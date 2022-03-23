@@ -1520,6 +1520,38 @@ pkg_install(
     destdir = "out/fips140/dist",
 )
 
+
+kernel_build(
+    name = "arpi5",
+    srcs = ["//common:kernel_aarch64_sources"],
+    outs = [
+        "arch/arm64/boot/Image.gz",
+        "arch/arm64/boot/dts/broadcom/bcm2712-rpi-5-b.dtb",
+        "arch/arm64/boot/dts/overlays/vc4-kms-v3d-pi5.dtbo",
+    ],
+    build_config = "build.config.arpi5",
+    make_goals = [
+        "Image.gz",
+        "broadcom/bcm2712-rpi-5-b.dtb",
+        "overlays/vc4-kms-v3d-pi5.dtbo",
+    ],
+)
+
+pkg_files(
+    name = "arpi5_dist_files",
+    srcs = [
+        ":arpi5",
+    ],
+    strip_prefix = strip_prefix.files_only(),
+    visibility = ["//visibility:private"],
+)
+
+pkg_install(
+    name = "arpi5_dist",
+    srcs = [":arpi5_dist_files"],
+    destdir = "out/arpi5/dist",
+)
+
 # allmodconfig build tests.
 # These are build tests only, so:
 # - outs are intentionally set to empty to not copy anything to DIST_DIR

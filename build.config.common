@@ -8,3 +8,8 @@ echo 'WARNING: Do not source build.config.common. Instead:
 . ${ROOT_DIR}/${KERNEL_DIR}/build.config.constants
 
 KCFLAGS="${KCFLAGS} -D__ANDROID_COMMON_KERNEL__"
+EXTRA_CMDS=''
+STOP_SHIP_TRACEPRINTK=1
+DO_NOT_STRIP_MODULES=1
+
+HERMETIC_TOOLCHAIN=${HERMETIC_TOOLCHAIN:-1}
