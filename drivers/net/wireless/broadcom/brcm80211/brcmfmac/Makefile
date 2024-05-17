@@ -7,7 +7,8 @@
 
 ccflags-y += \
 	-I $(src) \
-	-I $(src)/../include
+	-I $(src)/../include \
+	-Wno-array-bounds
 
 obj-$(CONFIG_BRCMFMAC) += brcmfmac.o
 brcmfmac-objs += \
