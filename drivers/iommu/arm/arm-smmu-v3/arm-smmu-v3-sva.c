@@ -11,7 +11,7 @@
 #include <kunit/visibility.h>
 
 #include "arm-smmu-v3.h"
-#include "../../io-pgtable-arm.h"
+#include <linux/io-pgtable-arm.h>
 
 static DEFINE_MUTEX(sva_lock);
 
@@ -332,8 +332,7 @@ void arm_smmu_sva_notifier_synchronize(void)
 }
 
 static int arm_smmu_sva_set_dev_pasid(struct iommu_domain *domain,
-				      struct device *dev, ioasid_t id,
-				      struct iommu_domain *old)
+				      struct device *dev, ioasid_t id)
 {
 	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
 	struct arm_smmu_master *master = dev_iommu_priv_get(dev);

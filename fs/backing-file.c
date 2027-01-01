@@ -12,7 +12,6 @@
 #include <linux/backing-file.h>
 #include <linux/splice.h>
 #include <linux/mm.h>
-#include <linux/security.h>
 
 #include "internal.h"
 
@@ -30,11 +29,10 @@
  * returned file into a container structure that also stores the stacked
  * file's path, which can be retrieved using backing_file_user_path().
  */
-struct file *backing_file_open(const struct file *user_file, int flags,
+struct file *backing_file_open(const struct path *user_path, int flags,
 			       const struct path *real_path,
 			       const struct cred *cred)
 {
-	const struct path *user_path = file_user_path(user_file);
 	struct inode *real_inode = d_inode(real_path->dentry);
 	struct file *f;
 	int error;
@@ -50,12 +48,12 @@ struct file *backing_file_open(const struct file *user_file, int flags,
 			return ERR_PTR(-EPERM);
 	}
 
-	f = alloc_empty_backing_file(flags, cred, user_file);
+	f = alloc_empty_backing_file(flags, cred);
 	if (IS_ERR(f))
 		return f;
 
 	path_get(user_path);
-	backing_file_set_user_path(f, user_path);
+	*backing_file_user_path(f) = *user_path;
 	error = vfs_open(real_path, f);
 	if (error) {
 		fput(f);
@@ -66,21 +64,20 @@ struct file *backing_file_open(const struct file *user_file, int flags,
 }
 EXPORT_SYMBOL_GPL(backing_file_open);
 
-struct file *backing_tmpfile_open(const struct file *user_file, int flags,
+struct file *backing_tmpfile_open(const struct path *user_path, int flags,
 				  const struct path *real_parentpath,
 				  umode_t mode, const struct cred *cred)
 {
 	struct mnt_idmap *real_idmap = mnt_idmap(real_parentpath->mnt);
-	const struct path *user_path = &user_file->f_path;
 	struct file *f;
 	int error;
 
-	f = alloc_empty_backing_file(flags, cred, user_file);
+	f = alloc_empty_backing_file(flags, cred);
 	if (IS_ERR(f))
 		return f;
 
 	path_get(user_path);
-	backing_file_set_user_path(f, user_path);
+	*backing_file_user_path(f) = *user_path;
 	error = vfs_tmpfile(real_idmap, real_parentpath, f, mode);
 	if (error) {
 		fput(f);
@@ -109,7 +106,7 @@ static struct kmem_cache *backing_aio_cachep;
  */
 #define BACKING_IOCB_MASK \
 	(IOCB_NOWAIT | IOCB_HIPRI | IOCB_DSYNC | IOCB_SYNC | IOCB_APPEND | \
-	 (__force int) RWF_NOAPPEND)
+	 IOCB_DONTCACHE | (__force int) RWF_NOAPPEND)
 
 static rwf_t iocb_to_rw_flags(int flags)
 {
@@ -361,7 +358,6 @@ EXPORT_SYMBOL_GPL(backing_file_splice_write);
 int backing_file_mmap(struct file *file, struct vm_area_struct *vma,
 		      struct backing_file_ctx *ctx)
 {
-	struct file *user_file = vma->vm_file;
 	const struct cred *old_cred;
 	int ret;
 
@@ -379,12 +375,6 @@ int backing_file_mmap(struct file *file, struct vm_area_struct *vma,
 	vma_set_file(vma, file);
 
 	old_cred = override_creds(ctx->cred);
-	ret = security_mmap_backing_file(vma, file, user_file);
-	if (ret) {
-		revert_creds(old_cred);
-		return ret;
-	}
-
 	ret = call_mmap(vma->vm_file, vma);
 	revert_creds(old_cred);
 

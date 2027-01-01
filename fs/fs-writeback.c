@@ -79,6 +79,8 @@ static inline struct inode *wb_inode(struct list_head *head)
  */
 #define CREATE_TRACE_POINTS
 #include <trace/events/writeback.h>
+#undef CREATE_TRACE_POINTS
+#include <trace/hooks/fs.h>
 
 EXPORT_TRACEPOINT_SYMBOL_GPL(wbc_writepage);
 
@@ -133,13 +135,14 @@ static bool inode_io_list_move_locked(struct inode *inode,
 	return false;
 }
 
-static void wb_wakeup(struct bdi_writeback *wb)
+void wb_wakeup(struct bdi_writeback *wb)
 {
 	spin_lock_irq(&wb->work_lock);
 	if (test_bit(WB_registered, &wb->state))
 		mod_delayed_work(bdi_wq, &wb->dwork, 0);
 	spin_unlock_irq(&wb->work_lock);
 }
+EXPORT_SYMBOL_GPL(wb_wakeup);
 
 /*
  * This function is used when the first inode for this wb is marked dirty. It
@@ -369,8 +372,7 @@ static struct bdi_writeback *inode_to_wb_and_lock_list(struct inode *inode)
 }
 
 struct inode_switch_wbs_context {
-	/* List of queued switching contexts for the wb */
-	struct llist_node	list;
+	struct rcu_work		work;
 
 	/*
 	 * Multiple inodes can be switched at once.  The switching procedure
@@ -380,6 +382,7 @@ struct inode_switch_wbs_context {
 	 * array embedded into struct inode_switch_wbs_context.  Otherwise
 	 * an inode could be left in a non-consistent state.
 	 */
+	struct bdi_writeback	*new_wb;
 	struct inode		*inodes[];
 };
 
@@ -488,28 +491,13 @@ skip_switch:
 	return switched;
 }
 
-static inline void cgroup_writeback_pin(struct super_block *sb)
+static void inode_switch_wbs_work_fn(struct work_struct *work)
 {
-	atomic_inc(&sb->s_isw_nr_in_flight);
-}
-
-static inline void cgroup_writeback_unpin(struct super_block *sb)
-{
-	if (atomic_dec_and_test(&sb->s_isw_nr_in_flight))
-		wake_up_var(&sb->s_isw_nr_in_flight);
-}
-
-static inline void cgroup_writeback_drain(struct super_block *sb)
-{
-	wait_var_event(&sb->s_isw_nr_in_flight,
-		       !atomic_read(&sb->s_isw_nr_in_flight));
-}
-
-static void process_inode_switch_wbs(struct bdi_writeback *new_wb,
-				     struct inode_switch_wbs_context *isw)
-{
+	struct inode_switch_wbs_context *isw =
+		container_of(to_rcu_work(work), struct inode_switch_wbs_context, work);
 	struct backing_dev_info *bdi = inode_to_bdi(isw->inodes[0]);
 	struct bdi_writeback *old_wb = isw->inodes[0]->i_wb;
+	struct bdi_writeback *new_wb = isw->new_wb;
 	unsigned long nr_switched = 0;
 	struct inode **inodep;
 
@@ -563,67 +551,26 @@ relock:
 		wb_put_many(old_wb, nr_switched);
 	}
 
-	for (inodep = isw->inodes; *inodep; inodep++) {
-		struct super_block *sb = (*inodep)->i_sb;
-
+	for (inodep = isw->inodes; *inodep; inodep++)
 		iput(*inodep);
-		cgroup_writeback_unpin(sb);
-	}
 	wb_put(new_wb);
 	kfree(isw);
 	atomic_dec(&isw_nr_in_flight);
 }
 
-void inode_switch_wbs_work_fn(struct work_struct *work)
-{
-	struct bdi_writeback *new_wb = container_of(work, struct bdi_writeback,
-						    switch_work);
-	struct inode_switch_wbs_context *isw, *next_isw;
-	struct llist_node *list;
-
-	list = llist_del_all(&new_wb->switch_wbs_ctxs);
-	/*
-	 * Nothing to do? That would be a problem as references held by isw
-	 * items protect wb from freeing...
-	 */
-	if (WARN_ON_ONCE(!list))
-		return;
-
-	/*
-	 * Grab our reference to wb so that it cannot get freed under us
-	 * after we process all the isw items.
-	 */
-	wb_get(new_wb);
-	/*
-	 * In addition to synchronizing among switchers, I_WB_SWITCH
-	 * tells the RCU protected stat update paths to grab the i_page
-	 * lock so that stat transfer can synchronize against them.
-	 * Let's continue after I_WB_SWITCH is guaranteed to be
-	 * visible.
-	 */
-	synchronize_rcu();
-
-	llist_for_each_entry_safe(isw, next_isw, list, list)
-		process_inode_switch_wbs(new_wb, isw);
-	wb_put(new_wb);
-}
-
 static bool inode_prepare_wbs_switch(struct inode *inode,
 				     struct bdi_writeback *new_wb)
 {
-	/* Avoid the atomic_inc/smp_mb dance once SB_ACTIVE is gone. */
-	if (!(inode->i_sb->s_flags & SB_ACTIVE))
-		return false;
-
 	/*
-	 * Pairs with smp_mb() in cgroup_writeback_umount(): the umounter either
-	 * sees a non-zero counter and waits, or we see SB_ACTIVE clear below.
+	 * Paired with smp_mb() in cgroup_writeback_umount().
+	 * isw_nr_in_flight must be increased before checking SB_ACTIVE and
+	 * grabbing an inode, otherwise isw_nr_in_flight can be observed as 0
+	 * in cgroup_writeback_umount() and the isw_wq will be not flushed.
 	 */
-	cgroup_writeback_pin(inode->i_sb);
 	smp_mb();
 
 	if (IS_DAX(inode))
-		goto out_unpin;
+		return false;
 
 	/* while holding I_WB_SWITCH, no one else can update the association */
 	spin_lock(&inode->i_lock);
@@ -631,24 +578,13 @@ static bool inode_prepare_wbs_switch(struct inode *inode,
 	    inode->i_state & (I_WB_SWITCH | I_FREEING | I_WILL_FREE) ||
 	    inode_to_wb(inode) == new_wb) {
 		spin_unlock(&inode->i_lock);
-		goto out_unpin;
+		return false;
 	}
 	inode->i_state |= I_WB_SWITCH;
 	__iget(inode);
 	spin_unlock(&inode->i_lock);
 
 	return true;
-
-out_unpin:
-	cgroup_writeback_unpin(inode->i_sb);
-	return false;
-}
-
-static void wb_queue_isw(struct bdi_writeback *wb,
-			 struct inode_switch_wbs_context *isw)
-{
-	if (llist_add(&isw->list, &wb->switch_wbs_ctxs))
-		queue_work(isw_wq, &wb->switch_work);
 }
 
 /**
@@ -664,7 +600,6 @@ static void inode_switch_wbs(struct inode *inode, int new_wb_id)
 	struct backing_dev_info *bdi = inode_to_bdi(inode);
 	struct cgroup_subsys_state *memcg_css;
 	struct inode_switch_wbs_context *isw;
-	struct bdi_writeback *new_wb = NULL;
 
 	/* noop if seems to be already in progress */
 	if (inode->i_state & I_WB_SWITCH)
@@ -680,37 +615,52 @@ static void inode_switch_wbs(struct inode *inode, int new_wb_id)
 
 	atomic_inc(&isw_nr_in_flight);
 
-	/* find and pin the new wb */
+	/*
+	 * Paired with synchronize_rcu() in cgroup_writeback_umount():
+	 * holding rcu_read_lock across inode_prepare_wbs_switch()
+	 * (covering the SB_ACTIVE check and the inode grab) and
+	 * wb_queue_isw() ensures synchronize_rcu() cannot return until
+	 * the work is queued, so the subsequent flush_workqueue() will
+	 * wait for the switch.
+	 */
 	rcu_read_lock();
+	/* find and pin the new wb */
 	memcg_css = css_from_id(new_wb_id, &memory_cgrp_subsys);
 	if (memcg_css && !css_tryget(memcg_css))
 		memcg_css = NULL;
-	rcu_read_unlock();
 	if (!memcg_css)
 		goto out_free;
 
-	new_wb = wb_get_create(bdi, memcg_css, GFP_ATOMIC);
+	isw->new_wb = wb_get_create(bdi, memcg_css, GFP_ATOMIC);
 	css_put(memcg_css);
-	if (!new_wb)
+	if (!isw->new_wb)
 		goto out_free;
 
-	if (!inode_prepare_wbs_switch(inode, new_wb))
+	if (!inode_prepare_wbs_switch(inode, isw->new_wb))
 		goto out_free;
 
 	isw->inodes[0] = inode;
 
-	wb_queue_isw(new_wb, isw);
+	/*
+	 * In addition to synchronizing among switchers, I_WB_SWITCH tells
+	 * the RCU protected stat update paths to grab the i_page
+	 * lock so that stat transfer can synchronize against them.
+	 * Let's continue after I_WB_SWITCH is guaranteed to be visible.
+	 */
+	INIT_RCU_WORK(&isw->work, inode_switch_wbs_work_fn);
+	queue_rcu_work(isw_wq, &isw->work);
+	rcu_read_unlock();
 	return;
 
 out_free:
+	rcu_read_unlock();
 	atomic_dec(&isw_nr_in_flight);
-	if (new_wb)
-		wb_put(new_wb);
+	if (isw->new_wb)
+		wb_put(isw->new_wb);
 	kfree(isw);
 }
 
-static bool isw_prepare_wbs_switch(struct bdi_writeback *new_wb,
-				   struct inode_switch_wbs_context *isw,
+static bool isw_prepare_wbs_switch(struct inode_switch_wbs_context *isw,
 				   struct list_head *list, int *nr)
 {
 	struct inode *inode, *tmp;
@@ -727,7 +677,7 @@ static bool isw_prepare_wbs_switch(struct bdi_writeback *new_wb,
 	list_for_each_entry_safe_reverse(inode, tmp, list, i_io_list) {
 		list_move(&inode->i_io_list, &scanned);
 
-		if (!inode_prepare_wbs_switch(inode, new_wb))
+		if (!inode_prepare_wbs_switch(inode, isw->new_wb))
 			continue;
 
 		isw->inodes[*nr] = inode;
@@ -755,7 +705,6 @@ bool cleanup_offline_cgwb(struct bdi_writeback *wb)
 {
 	struct cgroup_subsys_state *memcg_css;
 	struct inode_switch_wbs_context *isw;
-	struct bdi_writeback *new_wb;
 	int nr;
 	bool restart = false;
 
@@ -768,12 +717,12 @@ bool cleanup_offline_cgwb(struct bdi_writeback *wb)
 
 	for (memcg_css = wb->memcg_css->parent; memcg_css;
 	     memcg_css = memcg_css->parent) {
-		new_wb = wb_get_create(wb->bdi, memcg_css, GFP_KERNEL);
-		if (new_wb)
+		isw->new_wb = wb_get_create(wb->bdi, memcg_css, GFP_KERNEL);
+		if (isw->new_wb)
 			break;
 	}
-	if (unlikely(!new_wb))
-		new_wb = &wb->bdi->wb; /* wb_get() is noop for bdi's wb */
+	if (unlikely(!isw->new_wb))
+		isw->new_wb = &wb->bdi->wb; /* wb_get() is noop for bdi's wb */
 
 	nr = 0;
 	/*
@@ -783,6 +732,14 @@ bool cleanup_offline_cgwb(struct bdi_writeback *wb)
 	 * moved ones. Exclude syncs as process_inode_switch_wbs() does.
 	 */
 	down_read(&wb->bdi->wb_switch_rwsem);
+	/*
+	 * Paired with synchronize_rcu() in cgroup_writeback_umount().
+	 * Holding rcu_read_lock across the SB_ACTIVE check, the inode grab
+	 * and wb_queue_isw() ensures synchronize_rcu() cannot return until
+	 * the work is queued, so the subsequent flush_workqueue() will wait
+	 * for the switch.
+	 */
+	rcu_read_lock();
 	spin_lock(&wb->list_lock);
 	/*
 	 * In addition to the inodes that have completed writeback, also switch
@@ -792,22 +749,30 @@ bool cleanup_offline_cgwb(struct bdi_writeback *wb)
 	 * bandwidth restrictions, as writeback of inode metadata is not
 	 * accounted for.
 	 */
-	restart = isw_prepare_wbs_switch(new_wb, isw, &wb->b_attached, &nr);
+	restart = isw_prepare_wbs_switch(isw, &wb->b_attached, &nr);
 	if (!restart)
-		restart = isw_prepare_wbs_switch(new_wb, isw, &wb->b_dirty_time,
-						 &nr);
+		restart = isw_prepare_wbs_switch(isw, &wb->b_dirty_time, &nr);
 	spin_unlock(&wb->list_lock);
 	up_read(&wb->bdi->wb_switch_rwsem);
 
 	/* no attached inodes? bail out */
 	if (nr == 0) {
+		rcu_read_unlock();
 		atomic_dec(&isw_nr_in_flight);
-		wb_put(new_wb);
+		wb_put(isw->new_wb);
 		kfree(isw);
 		return restart;
 	}
 
-	wb_queue_isw(new_wb, isw);
+	/*
+	 * In addition to synchronizing among switchers, I_WB_SWITCH tells
+	 * the RCU protected stat update paths to grab the i_page
+	 * lock so that stat transfer can synchronize against them.
+	 * Let's continue after I_WB_SWITCH is guaranteed to be visible.
+	 */
+	INIT_RCU_WORK(&isw->work, inode_switch_wbs_work_fn);
+	queue_rcu_work(isw_wq, &isw->work);
+	rcu_read_unlock();
 
 	return restart;
 }
@@ -1217,27 +1182,44 @@ out_bdi_put:
 }
 
 /**
- * cgroup_writeback_umount - wait for in-flight inode wb switches on @sb
+ * cgroup_writeback_umount - flush inode wb switches for umount
  * @sb: target super_block
  *
- * Wait until every inode wb switch that already passed the SB_ACTIVE
- * check on this superblock has been completed by the worker.  Since
- * SB_ACTIVE is cleared before this is called, no new switches can start
- * for @sb, so s_isw_nr_in_flight will monotonically drop to zero.
+ * This function is called when a super_block is about to be destroyed and
+ * flushes in-flight inode wb switches.  An inode wb switch goes through
+ * RCU and then workqueue, so the two need to be flushed in order to ensure
+ * that all previously scheduled switches are finished.  As wb switches are
+ * rare occurrences and synchronize_rcu() can take a while, perform
+ * flushing iff wb switches are in flight.
  */
 void cgroup_writeback_umount(struct super_block *sb)
 {
+
 	if (!(sb->s_bdi->capabilities & BDI_CAP_WRITEBACK))
 		return;
 
 	/*
-	 * Pairs with smp_mb() in inode_prepare_wbs_switch(): we either observe
-	 * a non-zero counter and wait, or the switcher sees SB_ACTIVE clear
-	 * (cleared by generic_shutdown_super()) and bails before grabbing the
-	 * inode.
+	 * SB_ACTIVE should be reliably cleared before checking
+	 * isw_nr_in_flight, see generic_shutdown_super().
 	 */
 	smp_mb();
-	cgroup_writeback_drain(sb);
+
+	if (atomic_read(&isw_nr_in_flight)) {
+		/*
+		 * Paired with rcu_read_lock() in inode_switch_wbs() and
+		 * cleanup_offline_cgwb().  synchronize_rcu() waits for any
+		 * in-flight switcher that already passed the SB_ACTIVE check
+		 * to finish queueing its work, so flush_workqueue() below
+		 * will then drain it.
+		 */
+		synchronize_rcu();
+		/*
+		 * Use rcu_barrier() to wait for all pending callbacks to
+		 * ensure that all in-flight wb switches are in the workqueue.
+		 */
+		rcu_barrier();
+		flush_workqueue(isw_wq);
+	}
 }
 
 static int __init cgroup_writeback_init(void)
@@ -1368,6 +1350,7 @@ void inode_io_list_del(struct inode *inode)
 	spin_lock(&inode->i_lock);
 
 	inode->i_state &= ~I_SYNC_QUEUED;
+	trace_android_vh_inode_io_list_del(inode, wb);
 	list_del_init(&inode->i_io_list);
 	wb_io_lists_depopulated(wb);
 
@@ -1421,8 +1404,9 @@ void sb_clear_inode_writeback(struct inode *inode)
  * the case then the inode must have been redirtied while it was being written
  * out and we don't reset its dirtied_when.
  */
-static void redirty_tail_locked(struct inode *inode, struct bdi_writeback *wb)
+void redirty_tail_locked(struct inode *inode, struct bdi_writeback *wb)
 {
+	struct list_head *target_list = &wb->b_dirty;
 	assert_spin_locked(&inode->i_lock);
 
 	inode->i_state &= ~I_SYNC_QUEUED;
@@ -1436,15 +1420,17 @@ static void redirty_tail_locked(struct inode *inode, struct bdi_writeback *wb)
 		wb_io_lists_depopulated(wb);
 		return;
 	}
-	if (!list_empty(&wb->b_dirty)) {
+	trace_android_vh_redirty_tail_locked(&target_list, inode, wb);
+	if (!list_empty(target_list)) {
 		struct inode *tail;
 
-		tail = wb_inode(wb->b_dirty.next);
+		tail = wb_inode(target_list->next);
 		if (time_before(inode->dirtied_when, tail->dirtied_when))
 			inode->dirtied_when = jiffies;
 	}
-	inode_io_list_move_locked(inode, wb, &wb->b_dirty);
+	inode_io_list_move_locked(inode, wb, target_list);
 }
+EXPORT_SYMBOL_GPL(redirty_tail_locked);
 
 static void redirty_tail(struct inode *inode, struct bdi_writeback *wb)
 {
@@ -1562,6 +1548,7 @@ static void queue_io(struct bdi_writeback *wb, struct wb_writeback_work *work,
 	assert_spin_locked(&wb->list_lock);
 	list_splice_init(&wb->b_more_io, &wb->b_io);
 	moved = move_expired_inodes(&wb->b_dirty, &wb->b_io, dirtied_before);
+	trace_android_vh_queue_io(wb, work->for_kupdate, dirtied_before, &moved);
 	if (!work->for_sync)
 		time_expire_jif = jiffies - dirtytime_expire_interval * HZ;
 	moved += move_expired_inodes(&wb->b_dirty_time, &wb->b_io,
@@ -2654,6 +2641,8 @@ void __mark_inode_dirty(struct inode *inode, int flags)
 			else
 				dirty_list = &wb->b_dirty_time;
 
+			trace_android_vh_mark_inode_dirty(inode, wb,
+							       &dirty_list);
 			wakeup_bdi = inode_io_list_move_locked(inode, wb,
 							       dirty_list);
 

@@ -31,6 +31,7 @@
 #include <linux/device/devres.h>
 #include <linux/device/driver.h>
 #include <linux/cleanup.h>
+#include <linux/android_kabi.h>
 #include <asm/device.h>
 
 struct device;
@@ -84,10 +85,6 @@ int subsys_virtual_register(const struct bus_type *subsys,
  * information, equivalent to the kobj_type of a kobject.
  * If "name" is specified, the uevent will contain it in
  * the DEVTYPE variable.
- *
- * @need_parent_lock:	When probing or removing a device of this type,
- *			driver core should lock the device's parent. Note that
- *			the device must hold a reference to its parent.
  */
 struct device_type {
 	const char *name;
@@ -98,7 +95,6 @@ struct device_type {
 	void (*release)(struct device *dev);
 
 	const struct dev_pm_ops *pm;
-	bool need_parent_lock;
 };
 
 /**
@@ -285,6 +281,28 @@ int __must_check device_create_bin_file(struct device *dev,
 					const struct bin_attribute *attr);
 void device_remove_bin_file(struct device *dev,
 			    const struct bin_attribute *attr);
+
+/* allows to add/remove a custom action to devres stack */
+void devm_remove_action(struct device *dev, void (*action)(void *), void *data);
+void devm_release_action(struct device *dev, void (*action)(void *), void *data);
+
+int __devm_add_action(struct device *dev, void (*action)(void *), void *data, const char *name);
+#define devm_add_action(dev, action, data) \
+	__devm_add_action(dev, action, data, #action)
+
+static inline int __devm_add_action_or_reset(struct device *dev, void (*action)(void *),
+					     void *data, const char *name)
+{
+	int ret;
+
+	ret = __devm_add_action(dev, action, data, name);
+	if (ret)
+		action(data);
+
+	return ret;
+}
+#define devm_add_action_or_reset(dev, action, data) \
+	__devm_add_action_or_reset(dev, action, data, #action)
 
 /**
  * devm_alloc_percpu - Resource-managed alloc_percpu
@@ -483,22 +501,6 @@ struct device_physical_location {
 };
 
 /**
- * enum struct_device_flags - Flags in struct device
- *
- * Each flag should have a set of accessor functions created via
- * __create_dev_flag_accessors() for each access.
- *
- * @DEV_FLAG_READY_TO_PROBE: If set then device_add() has finished enough
- *		initialization that probe could be called.
- * @DEV_FLAG_COUNT: Number of defined struct_device_flags.
- */
-enum struct_device_flags {
-	DEV_FLAG_READY_TO_PROBE = 0,
-
-	DEV_FLAG_COUNT
-};
-
-/**
  * struct device - The basic device structure
  * @parent:	The device's "parent" device, the device to which it is attached.
  * 		In most cases, a parent device is some sort of bus or host
@@ -523,8 +525,6 @@ enum struct_device_flags {
  * 		on.  This shrinks the "Board Support Packages" (BSPs) and
  * 		minimizes board-specific #ifdefs in drivers.
  * @driver_data: Private pointer for driver specific info.
- * @driver_override: Driver name to force a match.  Do not touch directly; use
- *		     device_set_driver_override() instead.
  * @links:	Links to suppliers and consumers of this device.
  * @power:	For device power management.
  *		See Documentation/driver-api/pm/devices.rst for details.
@@ -593,7 +593,6 @@ enum struct_device_flags {
  * @dma_skip_sync: DMA sync operations can be skipped for coherent buffers.
  * @dma_iommu: Device is using default IOMMU implementation for DMA and
  *		doesn't rely on dma_ops structure.
- * @flags:	DEV_FLAG_XXX flags. Use atomic bitfield operations to modify.
  *
  * At the lowest level, every device in a Linux system is represented by an
  * instance of struct device. The device structure contains the information
@@ -619,10 +618,6 @@ struct device {
 					   core doesn't touch it */
 	void		*driver_data;	/* Driver data, set and get with
 					   dev_set_drvdata/dev_get_drvdata */
-	struct {
-		const char	*name;
-		spinlock_t	lock;
-	} driver_override;
 	struct mutex		mutex;	/* mutex to synchronize calls to
 					 * its driver.
 					 */
@@ -716,35 +711,15 @@ struct device {
 #ifdef CONFIG_IOMMU_DMA
 	bool			dma_iommu:1;
 #endif
-
-	DECLARE_BITMAP(flags, DEV_FLAG_COUNT);
+	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_RESERVE(2);
+	ANDROID_KABI_RESERVE(3);
+	ANDROID_KABI_RESERVE(4);
+	ANDROID_KABI_RESERVE(5);
+	ANDROID_KABI_RESERVE(6);
+	ANDROID_KABI_RESERVE(7);
+	ANDROID_KABI_RESERVE(8);
 };
-
-#define __create_dev_flag_accessors(accessor_name, flag_name) \
-static inline bool dev_##accessor_name(const struct device *dev) \
-{ \
-	return test_bit(flag_name, dev->flags); \
-} \
-static inline void dev_set_##accessor_name(struct device *dev) \
-{ \
-	set_bit(flag_name, dev->flags); \
-} \
-static inline void dev_clear_##accessor_name(struct device *dev) \
-{ \
-	clear_bit(flag_name, dev->flags); \
-} \
-static inline void dev_assign_##accessor_name(struct device *dev, bool value) \
-{ \
-	assign_bit(flag_name, dev->flags, value); \
-} \
-static inline bool dev_test_and_set_##accessor_name(struct device *dev) \
-{ \
-	return test_and_set_bit(flag_name, dev->flags); \
-}
-
-__create_dev_flag_accessors(ready_to_probe, DEV_FLAG_READY_TO_PROBE);
-
-#undef __create_dev_flag_accessors
 
 /**
  * struct device_link - Device link representation.
@@ -772,57 +747,11 @@ struct device_link {
 	struct kref kref;
 	struct work_struct rm_work;
 	bool supplier_preactivated; /* Owned by consumer probe. */
+	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_RESERVE(2);
 };
 
 #define kobj_to_dev(__kobj)	container_of_const(__kobj, struct device, kobj)
-
-int __device_set_driver_override(struct device *dev, const char *s, size_t len);
-
-/**
- * device_set_driver_override() - Helper to set or clear driver override.
- * @dev: Device to change
- * @s: NUL-terminated string, new driver name to force a match, pass empty
- *     string to clear it ("" or "\n", where the latter is only for sysfs
- *     interface).
- *
- * Helper to set or clear driver override of a device.
- *
- * Returns: 0 on success or a negative error code on failure.
- */
-static inline int device_set_driver_override(struct device *dev, const char *s)
-{
-	return __device_set_driver_override(dev, s, s ? strlen(s) : 0);
-}
-
-/**
- * device_has_driver_override() - Check if a driver override has been set.
- * @dev: device to check
- *
- * Returns true if a driver override has been set for this device.
- */
-static inline bool device_has_driver_override(struct device *dev)
-{
-	guard(spinlock)(&dev->driver_override.lock);
-	return !!dev->driver_override.name;
-}
-
-/**
- * device_match_driver_override() - Match a driver against the device's driver_override.
- * @dev: device to check
- * @drv: driver to match against
- *
- * Returns > 0 if a driver override is set and matches the given driver, 0 if a
- * driver override is set but does not match, or < 0 if a driver override is not
- * set at all.
- */
-static inline int device_match_driver_override(struct device *dev,
-					       const struct device_driver *drv)
-{
-	guard(spinlock)(&dev->driver_override.lock);
-	if (dev->driver_override.name)
-		return !strcmp(dev->driver_override.name, drv->name);
-	return -1;
-}
 
 /**
  * device_iommu_mapped - Returns true when the device DMA is translated
@@ -975,15 +904,6 @@ static inline void dev_pm_set_driver_flags(struct device *dev, u32 flags)
 static inline bool dev_pm_test_driver_flags(struct device *dev, u32 flags)
 {
 	return !!(dev->power.driver_flags & flags);
-}
-
-static inline bool dev_pm_smart_suspend(struct device *dev)
-{
-#ifdef CONFIG_PM_SLEEP
-	return dev->power.smart_suspend;
-#else
-	return false;
-#endif
 }
 
 static inline void device_lock(struct device *dev)
@@ -1244,11 +1164,6 @@ void device_link_remove(void *consumer, struct device *supplier);
 void device_links_supplier_sync_state_pause(void);
 void device_links_supplier_sync_state_resume(void);
 void device_link_wait_removal(void);
-
-static inline bool device_link_test(const struct device_link *link, u32 flags)
-{
-	return !!(link->flags & flags);
-}
 
 /* Create alias, so I can be autoloaded. */
 #define MODULE_ALIAS_CHARDEV(major,minor) \

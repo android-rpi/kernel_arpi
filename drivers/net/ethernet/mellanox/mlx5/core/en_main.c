@@ -4401,9 +4401,9 @@ static netdev_features_t mlx5e_fix_features(struct net_device *netdev,
 
 	if (mlx5e_is_uplink_rep(priv)) {
 		features = mlx5e_fix_uplink_rep_features(netdev, features);
-		netdev->netns_immutable = true;
+		netdev->netns_local = true;
 	} else {
-		netdev->netns_immutable = false;
+		netdev->netns_local = false;
 	}
 
 	mutex_unlock(&priv->state_lock);

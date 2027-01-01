@@ -4786,7 +4786,7 @@ static struct folio_queue *cifs_alloc_folioq_buffer(ssize_t size)
 			p = kmalloc(sizeof(*p), GFP_NOFS);
 			if (!p)
 				goto nomem;
-			folioq_init(p, 0);
+			folioq_init(p);
 			if (tail) {
 				tail->next = p;
 				p->prev = tail;

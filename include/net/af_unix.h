@@ -31,9 +31,9 @@ struct unix_vertex {
 	struct list_head edges;
 	struct list_head entry;
 	struct list_head scc_entry;
-	u64 out_degree;
-	u64 index;
-	u64 scc_index;
+	unsigned long out_degree;
+	unsigned long index;
+	unsigned long scc_index;
 };
 
 struct unix_edge {
@@ -87,9 +87,7 @@ struct unix_sock {
 	struct socket_wq	peer_wq;
 	wait_queue_entry_t	peer_wake;
 	struct scm_stat		scm_stat;
-#if IS_ENABLED(CONFIG_AF_UNIX_OOB)
 	struct sk_buff		*oob_skb;
-#endif
 };
 
 #define unix_sk(ptr) container_of_const(ptr, struct unix_sock, sk)

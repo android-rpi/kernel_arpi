@@ -24,6 +24,10 @@
 #include "pci.h"
 #include "pcie/portdrv.h"
 
+#include <trace/hooks/pci.h>
+#include <linux/android_kabi.h>
+ANDROID_KABI_DECLONLY(trace_eval_map);
+
 struct pci_dynid {
 	struct list_head node;
 	struct pci_device_id id;
@@ -193,11 +197,9 @@ static const struct pci_device_id *pci_match_device(struct pci_driver *drv,
 {
 	const struct pci_device_id *found_id = NULL;
 	struct pci_device_id dev_id;
-	int ret;
 
 	/* When driver_override is set, only bind to the matching driver */
-	ret = device_match_driver_override(&dev->dev, &drv->driver);
-	if (ret == 0)
+	if (dev->driver_override && strcmp(dev->driver_override, drv->name))
 		return NULL;
 
 	dev_id = pci_id_from_device(dev);
@@ -213,12 +215,12 @@ static const struct pci_device_id *pci_match_device(struct pci_driver *drv,
 		}
 	}
 
-	found_id = do_pci_match_id(drv->id_table, &dev_id, ret > 0);
+	found_id = do_pci_match_id(drv->id_table, &dev_id, dev->driver_override);
 	if (found_id)
 		return found_id;
 
 	/* driver_override will always match, send a dummy id */
-	if (ret > 0)
+	if (dev->driver_override)
 		return &pci_device_id_any;
 	return NULL;
 }
@@ -455,7 +457,7 @@ static int __pci_device_probe(struct pci_driver *drv, struct pci_dev *pci_dev)
 static inline bool pci_device_can_probe(struct pci_dev *pdev)
 {
 	return (!pdev->is_virtfn || pdev->physfn->sriov->drivers_autoprobe ||
-		device_has_driver_override(&pdev->dev));
+		pdev->driver_override);
 }
 #else
 static inline bool pci_device_can_probe(struct pci_dev *pdev)
@@ -580,17 +582,28 @@ static void pci_pm_default_resume(struct pci_dev *pci_dev)
 	pci_enable_wake(pci_dev, PCI_D0, false);
 }
 
-static void pci_pm_power_up_and_verify_state(struct pci_dev *pci_dev)
+static int pci_pm_power_up_and_verify_state(struct pci_dev *pci_dev)
 {
-	pci_power_up(pci_dev);
+	int ret, state_ret = 0;
+
+	ret = pci_power_up(pci_dev);
 	pci_update_current_state(pci_dev, PCI_D0);
+
+	trace_android_vh_pci_pm_verify_state(&state_ret, &pci_dev->current_state);
+	if (ret && state_ret) {
+		dev_err(&pci_dev->dev, "Failed to power up device: %d\n", ret);
+		return ret;
+	}
+
+	return 0;
 }
 
 static void pci_pm_default_resume_early(struct pci_dev *pci_dev)
 {
-	pci_pm_power_up_and_verify_state(pci_dev);
-	pci_restore_state(pci_dev);
-	pci_pme_restore(pci_dev);
+	if (!pci_pm_power_up_and_verify_state(pci_dev)) {
+		pci_restore_state(pci_dev);
+		pci_pme_restore(pci_dev);
+	}
 }
 
 static void pci_pm_bridge_power_up_actions(struct pci_dev *pci_dev)
@@ -839,7 +852,8 @@ static int pci_pm_suspend(struct device *dev)
 	 * suspend callbacks can cope with runtime-suspended devices, it is
 	 * better to resume the device from runtime suspend here.
 	 */
-	if (!dev_pm_smart_suspend(dev) || pci_dev_need_resume(pci_dev)) {
+	if (!dev_pm_test_driver_flags(dev, DPM_FLAG_SMART_SUSPEND) ||
+	    pci_dev_need_resume(pci_dev)) {
 		pm_runtime_resume(dev);
 		pci_dev->state_saved = false;
 	} else {
@@ -1133,8 +1147,8 @@ static int pci_pm_thaw_noirq(struct device *dev)
 	 * in case the driver's "freeze" callbacks put it into a low-power
 	 * state.
 	 */
-	pci_pm_power_up_and_verify_state(pci_dev);
-	pci_restore_state(pci_dev);
+	if (!pci_pm_power_up_and_verify_state(pci_dev))
+		pci_restore_state(pci_dev);
 
 	if (pci_has_legacy_pm_support(pci_dev))
 		return 0;
@@ -1180,7 +1194,8 @@ static int pci_pm_poweroff(struct device *dev)
 	}
 
 	/* The reason to do that is the same as in pci_pm_suspend(). */
-	if (!dev_pm_smart_suspend(dev) || pci_dev_need_resume(pci_dev)) {
+	if (!dev_pm_test_driver_flags(dev, DPM_FLAG_SMART_SUSPEND) ||
+	    pci_dev_need_resume(pci_dev)) {
 		pm_runtime_resume(dev);
 		pci_dev->state_saved = false;
 	} else {
@@ -1702,7 +1717,6 @@ static void pci_dma_cleanup(struct device *dev)
 
 const struct bus_type pci_bus_type = {
 	.name		= "pci",
-	.driver_override = true,
 	.match		= pci_bus_match,
 	.uevent		= pci_uevent,
 	.probe		= pci_device_probe,

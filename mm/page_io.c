@@ -27,6 +27,10 @@
 #include <linux/zswap.h>
 #include "swap.h"
 
+#undef CREATE_TRACE_POINTS
+#include <trace/hooks/mm.h>
+#include <trace/hooks/vmscan.h>
+
 static void __end_swap_bio_write(struct bio *bio)
 {
 	struct folio *folio = bio_first_folio_all(bio);
@@ -244,6 +248,7 @@ int swap_writepage(struct page *page, struct writeback_control *wbc)
 	int ret;
 
 	if (folio_free_swap(folio)) {
+		trace_android_vh_shrink_folio_lock_owner_clear(folio);
 		folio_unlock(folio);
 		return 0;
 	}
@@ -254,6 +259,7 @@ int swap_writepage(struct page *page, struct writeback_control *wbc)
 	ret = arch_prepare_to_swap(folio);
 	if (ret) {
 		folio_mark_dirty(folio);
+		trace_android_vh_shrink_folio_lock_owner_clear(folio);
 		folio_unlock(folio);
 		return ret;
 	}
@@ -266,6 +272,7 @@ int swap_writepage(struct page *page, struct writeback_control *wbc)
 	 */
 	if (is_folio_zero_filled(folio)) {
 		swap_zeromap_folio_set(folio);
+		trace_android_vh_shrink_folio_lock_owner_clear(folio);
 		folio_unlock(folio);
 		return 0;
 	} else {
@@ -277,6 +284,7 @@ int swap_writepage(struct page *page, struct writeback_control *wbc)
 		swap_zeromap_folio_clear(folio);
 	}
 	if (zswap_store(folio)) {
+		trace_android_vh_shrink_folio_lock_owner_clear(folio);
 		folio_unlock(folio);
 		return 0;
 	}
@@ -380,6 +388,7 @@ static void swap_writepage_fs(struct folio *folio, struct writeback_control *wbc
 
 	count_swpout_vm_event(folio);
 	folio_start_writeback(folio);
+	trace_android_vh_shrink_folio_lock_owner_clear(folio);
 	folio_unlock(folio);
 	if (wbc->swap_plug)
 		sio = *wbc->swap_plug;
@@ -414,6 +423,13 @@ static void swap_writepage_bdev_sync(struct folio *folio,
 {
 	struct bio_vec bv;
 	struct bio bio;
+	bool written = false;
+
+	trace_android_rvh_swap_writepage_bdev_sync(sis->bdev,
+		swap_folio_sector(folio) + get_start_sect(sis->bdev),
+		&folio->page, &written);
+	if (written)
+		return;
 
 	bio_init(&bio, sis->bdev, &bv, 1,
 		 REQ_OP_WRITE | REQ_SWAP | wbc_to_write_flags(wbc));
@@ -424,6 +440,7 @@ static void swap_writepage_bdev_sync(struct folio *folio,
 	count_swpout_vm_event(folio);
 
 	folio_start_writeback(folio);
+	trace_android_vh_shrink_folio_lock_owner_clear(folio);
 	folio_unlock(folio);
 
 	submit_bio_wait(&bio);
@@ -445,6 +462,7 @@ static void swap_writepage_bdev_async(struct folio *folio,
 	bio_associate_blkg_from_page(bio, folio);
 	count_swpout_vm_event(folio);
 	folio_start_writeback(folio);
+	trace_android_vh_shrink_folio_lock_owner_clear(folio);
 	folio_unlock(folio);
 	submit_bio(bio);
 }
@@ -452,24 +470,32 @@ static void swap_writepage_bdev_async(struct folio *folio,
 void __swap_writepage(struct folio *folio, struct writeback_control *wbc)
 {
 	struct swap_info_struct *sis = swp_swap_info(folio->swap);
+	unsigned long sis_flags = 0;
+	unsigned long swap_writepage_start;
 
 	VM_BUG_ON_FOLIO(!folio_test_swapcache(folio), folio);
+	trace_android_vh_swap_writepage_start(&swap_writepage_start);
 	/*
 	 * ->flags can be updated non-atomicially (scan_swap_map_slots),
 	 * but that will never affect SWP_FS_OPS, so the data_race
 	 * is safe.
 	 */
-	if (data_race(sis->flags & SWP_FS_OPS))
+	sis_flags = data_race(sis->flags);
+	trace_android_vh_swap_writepage(&sis_flags, &folio->page);
+	if (sis_flags & SWP_FS_OPS)
 		swap_writepage_fs(folio, wbc);
 	/*
 	 * ->flags can be updated non-atomicially (scan_swap_map_slots),
-	 * but that will never affect SWP_SYNCHRONOUS_IO, so the data_race
+	 * but that will never affect __SWP_WRITE_SYNCHRONOUS_IO, so the data_race
 	 * is safe.
 	 */
-	else if (data_race(sis->flags & SWP_SYNCHRONOUS_IO))
+	else if (sis_flags & __SWP_WRITE_SYNCHRONOUS_IO)
 		swap_writepage_bdev_sync(folio, wbc, sis);
 	else
 		swap_writepage_bdev_async(folio, wbc, sis);
+
+	trace_android_vh_swap_writepage_end(&folio->page, wbc,
+		swap_writepage_start);
 }
 
 void swap_write_unplug(struct swap_iocb *sio)
@@ -577,6 +603,15 @@ static void swap_read_folio_bdev_sync(struct folio *folio,
 {
 	struct bio_vec bv;
 	struct bio bio;
+	bool read = false;
+
+	trace_android_rvh_swap_read_folio_bdev_sync(sis->bdev,
+		swap_folio_sector(folio) + get_start_sect(sis->bdev),
+		&folio->page, &read);
+	if (read) {
+		count_vm_events(PSWPIN, folio_nr_pages(folio));
+		return;
+	}
 
 	bio_init(&bio, sis->bdev, &bv, 1, REQ_OP_READ);
 	bio.bi_iter.bi_sector = swap_folio_sector(folio);
@@ -588,6 +623,7 @@ static void swap_read_folio_bdev_sync(struct folio *folio,
 	get_task_struct(current);
 	count_vm_events(PSWPIN, folio_nr_pages(folio));
 	submit_bio_wait(&bio);
+	trace_android_vh_swap_bio_charge(&bio);
 	__end_swap_bio_read(&bio);
 	put_task_struct(current);
 }
@@ -612,10 +648,12 @@ void swap_read_folio(struct folio *folio, struct swap_iocb **plug)
 	bool workingset = folio_test_workingset(folio);
 	unsigned long pflags;
 	bool in_thrashing;
+	unsigned long swapin_start;
 
 	VM_BUG_ON_FOLIO(!folio_test_swapcache(folio) && !synchronous, folio);
 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
 	VM_BUG_ON_FOLIO(folio_test_uptodate(folio), folio);
+	trace_android_vh_swapin_start(&swapin_start);
 
 	/*
 	 * Count submission time as memory stall and delay. When the device
@@ -653,6 +691,7 @@ finish:
 		psi_memstall_leave(&pflags);
 	}
 	delayacct_swapin_end();
+	trace_android_vh_swapin_end(folio, swapin_start);
 }
 
 void __swap_read_unplug(struct swap_iocb *sio)

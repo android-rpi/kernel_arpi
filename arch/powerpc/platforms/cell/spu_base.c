@@ -727,7 +727,7 @@ static inline void crash_register_spus(struct list_head *list)
 }
 #endif
 
-static void spu_shutdown(void *data)
+static void spu_shutdown(void)
 {
 	struct spu *spu;
 
@@ -739,12 +739,8 @@ static void spu_shutdown(void *data)
 	mutex_unlock(&spu_full_list_mutex);
 }
 
-static const struct syscore_ops spu_syscore_ops = {
+static struct syscore_ops spu_syscore_ops = {
 	.shutdown = spu_shutdown,
-};
-
-static struct syscore spu_syscore = {
-	.ops = &spu_syscore_ops,
 };
 
 static int __init init_spu_base(void)
@@ -780,7 +776,7 @@ static int __init init_spu_base(void)
 	crash_register_spus(&spu_full_list);
 	mutex_unlock(&spu_full_list_mutex);
 	spu_add_dev_attr(&dev_attr_stat);
-	register_syscore(&spu_syscore);
+	register_syscore_ops(&spu_syscore_ops);
 
 	spu_init_affinity();
 

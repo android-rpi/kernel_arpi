@@ -85,12 +85,10 @@ static unsigned int cs_dbs_update(struct cpufreq_policy *policy)
 	freq_step = get_freq_step(cs_tuners, policy);
 
 	/*
-	 * Apply deferred down steps only when the policy sample load is
-	 * below down_threshold. Otherwise, multiple deferred down steps may
-	 * cause a net frequency decrease outside the downscaling region.
+	 * Decrease requested_freq one freq_step for each idle period that
+	 * we didn't update the frequency.
 	 */
-	if (policy_dbs->max_sample_load < cs_tuners->down_threshold &&
-	    policy_dbs->idle_periods < UINT_MAX) {
+	if (policy_dbs->idle_periods < UINT_MAX) {
 		unsigned int freq_steps = policy_dbs->idle_periods * freq_step;
 
 		if (requested_freq > policy->min + freq_steps)
@@ -305,17 +303,6 @@ static void cs_start(struct cpufreq_policy *policy)
 	dbs_info->requested_freq = policy->cur;
 }
 
-static void cs_limits(struct cpufreq_policy *policy)
-{
-	struct cs_policy_dbs_info *dbs_info = to_dbs_info(policy->governor_data);
-
-	/*
-	 * The limits have changed, so may have the current frequency. Reset
-	 * requested_freq to avoid any unintended outcomes due to the mismatch.
-	 */
-	dbs_info->requested_freq = policy->cur;
-}
-
 static struct dbs_governor cs_governor = {
 	.gov = CPUFREQ_DBS_GOVERNOR_INITIALIZER("conservative"),
 	.kobj_type = { .default_groups = cs_groups },
@@ -325,7 +312,6 @@ static struct dbs_governor cs_governor = {
 	.init = cs_init,
 	.exit = cs_exit,
 	.start = cs_start,
-	.limits = cs_limits,
 };
 
 #define CPU_FREQ_GOV_CONSERVATIVE	(cs_governor.gov)

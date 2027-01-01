@@ -200,11 +200,6 @@ int dwc3_gadget_ep0_queue(struct usb_ep *ep, struct usb_request *request,
 	int				ret;
 
 	spin_lock_irqsave(&dwc->lock, flags);
-	if (dwc->err_state != DWC3_ERR_NONE) {
-		ret = -ESHUTDOWN;
-		goto out;
-	}
-
 	if (!dep->endpoint.desc || !dwc->pullups_connected || !dwc->connected) {
 		dev_err(dwc->dev, "%s: can't queue to disabled endpoint\n",
 				dep->name);
@@ -276,10 +271,6 @@ int dwc3_gadget_ep0_set_halt(struct usb_ep *ep, int value)
 	int				ret;
 
 	spin_lock_irqsave(&dwc->lock, flags);
-	if (dwc->err_state != DWC3_ERR_NONE) {
-		spin_unlock_irqrestore(&dwc->lock, flags);
-		return -ESHUTDOWN;
-	}
 	ret = __dwc3_gadget_ep0_set_halt(ep, value);
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
@@ -313,7 +304,7 @@ void dwc3_ep0_out_start(struct dwc3 *dwc)
 
 		dwc3_ep->flags &= ~DWC3_EP_DELAY_STOP;
 		if (dwc->connected)
-			dwc3_stop_active_transfer(dwc3_ep, false, true);
+			dwc3_stop_active_transfer(dwc3_ep, true, true);
 		else
 			dwc3_remove_requests(dwc, dwc3_ep, -ESHUTDOWN, false);
 	}

@@ -46,8 +46,13 @@
 #include <linux/uaccess.h>
 
 #include <trace/events/timer.h>
+#include <trace/hooks/syscall_check.h>
+#include <trace/hooks/timer.h>
 
 #include "tick-internal.h"
+
+EXPORT_TRACEPOINT_SYMBOL_GPL(hrtimer_expire_entry);
+EXPORT_TRACEPOINT_SYMBOL_GPL(hrtimer_expire_exit);
 
 /*
  * Masks for selecting the soft and hard context timers from
@@ -2135,10 +2140,14 @@ long hrtimer_nanosleep(ktime_t rqtp, const enum hrtimer_mode mode,
 {
 	struct restart_block *restart;
 	struct hrtimer_sleeper t;
+	ktime_t expires = rqtp;
+	u64 delta_ns = current->timer_slack_ns;
 	int ret = 0;
 
+	trace_android_vh_adjust_timer_slack(current, &expires, &delta_ns,
+					    ANDROID_TIMER_SLACK_NANOSLEEP);
 	hrtimer_init_sleeper_on_stack(&t, clockid, mode);
-	hrtimer_set_expires_range_ns(&t.timer, rqtp, current->timer_slack_ns);
+	hrtimer_set_expires_range_ns(&t.timer, expires, delta_ns);
 	ret = do_nanosleep(&t, mode);
 	if (ret != -ERESTART_RESTARTBLOCK)
 		goto out;
@@ -2171,6 +2180,7 @@ SYSCALL_DEFINE2(nanosleep, struct __kernel_timespec __user *, rqtp,
 	if (!timespec64_valid(&tu))
 		return -EINVAL;
 
+	trace_android_vh_check_nanosleep_syscall(&tu);
 	current->restart_block.fn = do_no_restart_syscall;
 	current->restart_block.nanosleep.type = rmtp ? TT_NATIVE : TT_NONE;
 	current->restart_block.nanosleep.rmtp = rmtp;
@@ -2193,6 +2203,7 @@ SYSCALL_DEFINE2(nanosleep_time32, struct old_timespec32 __user *, rqtp,
 	if (!timespec64_valid(&tu))
 		return -EINVAL;
 
+	trace_android_vh_check_nanosleep_syscall(&tu);
 	current->restart_block.fn = do_no_restart_syscall;
 	current->restart_block.nanosleep.type = rmtp ? TT_COMPAT : TT_NONE;
 	current->restart_block.nanosleep.compat_rmtp = rmtp;
@@ -2321,6 +2332,8 @@ schedule_hrtimeout_range_clock(ktime_t *expires, u64 delta,
 			       const enum hrtimer_mode mode, clockid_t clock_id)
 {
 	struct hrtimer_sleeper t;
+	ktime_t timer_expires;
+	u64 delta_ns;
 
 	/*
 	 * Optimize when a zero timeout value is given. It does not
@@ -2339,8 +2352,12 @@ schedule_hrtimeout_range_clock(ktime_t *expires, u64 delta,
 		return -EINTR;
 	}
 
+	timer_expires = *expires;
+	delta_ns = delta;
+	trace_android_vh_adjust_timer_slack(current, &timer_expires, &delta_ns,
+					    ANDROID_TIMER_SLACK_SCHED_HRTIMEOUT);
 	hrtimer_init_sleeper_on_stack(&t, clock_id, mode);
-	hrtimer_set_expires_range_ns(&t.timer, *expires, delta);
+	hrtimer_set_expires_range_ns(&t.timer, timer_expires, delta_ns);
 	hrtimer_sleeper_start_expires(&t, mode);
 
 	if (likely(t.task))

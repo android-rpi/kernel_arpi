@@ -296,21 +296,16 @@ static int regcache_maple_exit(struct regmap *map)
 	struct maple_tree *mt = map->cache;
 	MA_STATE(mas, mt, 0, UINT_MAX);
 	unsigned int *entry;
-	unsigned long flags;
 
 	/* if we've already been called then just return */
 	if (!mt)
 		return 0;
 
-	/*
-	 * Register access may take the Maple lock from hard IRQ context, so
-	 * preserve its IRQ-safe lockdep state during teardown.
-	 */
-	mas_lock_irqsave(&mas, flags);
+	mas_lock(&mas);
 	mas_for_each(&mas, entry, UINT_MAX)
 		kfree(entry);
 	__mt_destroy(mt);
-	mas_unlock_irqrestore(&mas, flags);
+	mas_unlock(&mas);
 
 	kfree(mt);
 	map->cache = NULL;

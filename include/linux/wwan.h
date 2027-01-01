@@ -7,6 +7,7 @@
 #include <linux/poll.h>
 #include <linux/netdevice.h>
 #include <linux/types.h>
+#include <linux/android_kabi.h>
 
 /**
  * enum wwan_port_type - WWAN port types
@@ -17,6 +18,8 @@
  * @WWAN_PORT_FIREHOSE: XML based command protocol
  * @WWAN_PORT_XMMRPC: Control protocol for Intel XMM modems
  * @WWAN_PORT_FASTBOOT: Fastboot protocol control
+ * @WWAN_PORT_ADB: ADB protocol control
+ * @WWAN_PORT_MIPC: MTK MIPC diagnostic interface
  *
  * @WWAN_PORT_MAX: Highest supported port types
  * @WWAN_PORT_UNKNOWN: Special value to indicate an unknown port type
@@ -30,6 +33,8 @@ enum wwan_port_type {
 	WWAN_PORT_FIREHOSE,
 	WWAN_PORT_XMMRPC,
 	WWAN_PORT_FASTBOOT,
+	WWAN_PORT_ADB,
+	WWAN_PORT_MIPC,
 
 	/* Add new port types above this line */
 
@@ -37,6 +42,12 @@ enum wwan_port_type {
 	WWAN_PORT_MAX = __WWAN_PORT_MAX - 1,
 	WWAN_PORT_UNKNOWN,
 };
+
+ANDROID_KABI_ENUMERATOR_IGNORE(wwan_port_type, WWAN_PORT_ADB);
+ANDROID_KABI_ENUMERATOR_IGNORE(wwan_port_type, WWAN_PORT_MIPC);
+ANDROID_KABI_ENUMERATOR_VALUE(wwan_port_type, __WWAN_PORT_MAX, 7);
+ANDROID_KABI_ENUMERATOR_VALUE(wwan_port_type, WWAN_PORT_MAX, 6);
+ANDROID_KABI_ENUMERATOR_VALUE(wwan_port_type, WWAN_PORT_UNKNOWN, 7);
 
 struct device;
 struct file;
@@ -64,6 +75,9 @@ struct wwan_port_ops {
 	int (*tx_blocking)(struct wwan_port *port, struct sk_buff *skb);
 	__poll_t (*tx_poll)(struct wwan_port *port, struct file *filp,
 			    poll_table *wait);
+
+	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_RESERVE(2);
 };
 
 /** struct wwan_port_caps - The WWAN port capbilities
@@ -180,6 +194,9 @@ struct wwan_ops {
 		       u32 if_id, struct netlink_ext_ack *extack);
 	void (*dellink)(void *ctxt, struct net_device *dev,
 			struct list_head *head);
+
+	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_RESERVE(2);
 };
 
 int wwan_register_ops(struct device *parent, const struct wwan_ops *ops,

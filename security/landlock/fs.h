@@ -10,10 +10,12 @@
 #ifndef _SECURITY_LANDLOCK_FS_H
 #define _SECURITY_LANDLOCK_FS_H
 
+#include <linux/build_bug.h>
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/rcupdate.h>
 
+#include "access.h"
 #include "cred.h"
 #include "ruleset.h"
 #include "setup.h"
@@ -57,7 +59,13 @@ struct landlock_file_security {
 
 #ifdef CONFIG_AUDIT
 	/**
-	 * @fown_layer: Compatibility storage for follow-up fowner changes.
+	 * @deny_masks: Domain layer levels that deny an optional access (see
+	 * _LANDLOCK_ACCESS_FS_OPTIONAL).
+	 */
+	deny_masks_t deny_masks;
+	/**
+	 * @fown_layer: Layer level of @fown_subject->domain with
+	 * LANDLOCK_SCOPE_SIGNAL.
 	 */
 	u8 fown_layer;
 #endif /* CONFIG_AUDIT */
@@ -81,6 +89,16 @@ struct landlock_file_security {
 	 */
 	struct pid *fown_tg;
 };
+
+#ifdef CONFIG_AUDIT
+
+/* Makes sure all layers can be identified. */
+/* clang-format off */
+static_assert((typeof_member(struct landlock_file_security, fown_layer))~0 >=
+	      LANDLOCK_MAX_NUM_LAYERS);
+/* clang-format off */
+
+#endif /* CONFIG_AUDIT */
 
 /**
  * struct landlock_superblock_security - Superblock security blob

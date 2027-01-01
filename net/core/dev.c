@@ -159,6 +159,7 @@
 #include <net/page_pool/helpers.h>
 #include <net/rps.h>
 #include <linux/phy_link_topology.h>
+#include <trace/hooks/net.h>
 
 #include "dev.h"
 #include "devmem.h"
@@ -1024,6 +1025,7 @@ out:
 	rcu_read_unlock();
 	return ret;
 }
+EXPORT_SYMBOL_GPL(netdev_get_name);
 
 static bool dev_addr_cmp(struct net_device *dev, unsigned short type,
 			 const char *ha)
@@ -3651,16 +3653,11 @@ static netdev_features_t gso_features_check(const struct sk_buff *skb,
 	 * IPv4 header has the potential to be fragmented.
 	 */
 	if (skb_shinfo(skb)->gso_type & SKB_GSO_TCPV4) {
-		const struct iphdr *iph;
-		struct iphdr _iph;
-		int nhoff = skb->encapsulation ?
-			    skb_inner_network_offset(skb) :
-			    skb_network_offset(skb);
+		struct iphdr *iph = skb->encapsulation ?
+				    inner_ip_hdr(skb) : ip_hdr(skb);
 
-		iph = skb_header_pointer(skb, nhoff, sizeof(_iph), &_iph);
-
-		if (!iph || !(iph->frag_off & htons(IP_DF)))
-			features &= ~dev->mangleid_features;
+		if (!(iph->frag_off & htons(IP_DF)))
+			features &= ~NETIF_F_TSO_MANGLEID;
 	}
 
 	/* NETIF_F_IPV6_CSUM does not support IPv6 extension headers,
@@ -3715,6 +3712,9 @@ static int xmit_one(struct sk_buff *skb, struct net_device *dev,
 
 	len = skb->len;
 	trace_net_dev_start_xmit(skb, dev);
+
+	trace_android_vh_dc_send_copy(skb, dev);
+
 	rc = netdev_start_xmit(skb, dev, txq, more);
 	trace_net_dev_xmit(skb, rc, dev, len);
 
@@ -3882,64 +3882,49 @@ struct sk_buff *validate_xmit_skb_list(struct sk_buff *skb, struct net_device *d
 }
 EXPORT_SYMBOL_GPL(validate_xmit_skb_list);
 
-static enum skb_drop_reason qdisc_pkt_len_init(struct sk_buff *skb)
+static void qdisc_pkt_len_init(struct sk_buff *skb)
 {
-	struct skb_shared_info *shinfo = skb_shinfo(skb);
-	unsigned int hdr_len, tlen;
-	u16 gso_segs;
+	const struct skb_shared_info *shinfo = skb_shinfo(skb);
 
 	qdisc_skb_cb(skb)->pkt_len = skb->len;
-	if (!shinfo->gso_size)
-		return SKB_NOT_DROPPED_YET;
-
-	gso_segs = shinfo->gso_segs;
 
 	/* To get more precise estimation of bytes sent on wire,
 	 * we add to pkt_len the headers size of all segments
 	 */
+	if (shinfo->gso_size && skb_transport_header_was_set(skb)) {
+		u16 gso_segs = shinfo->gso_segs;
+		unsigned int hdr_len;
 
-	/* mac layer + network layer */
-	if (!skb->encapsulation) {
-		if (unlikely(!skb_transport_header_was_set(skb)))
-			return SKB_NOT_DROPPED_YET;
+		/* mac layer + network layer */
 		hdr_len = skb_transport_offset(skb);
-	} else {
-		hdr_len = skb_inner_transport_offset(skb);
+
+		/* + transport layer */
+		if (likely(shinfo->gso_type & (SKB_GSO_TCPV4 | SKB_GSO_TCPV6))) {
+			const struct tcphdr *th;
+			struct tcphdr _tcphdr;
+
+			th = skb_header_pointer(skb, hdr_len,
+						sizeof(_tcphdr), &_tcphdr);
+			if (likely(th))
+				hdr_len += __tcp_hdrlen(th);
+		} else if (shinfo->gso_type & SKB_GSO_UDP_L4) {
+			struct udphdr _udphdr;
+
+			if (skb_header_pointer(skb, hdr_len,
+					       sizeof(_udphdr), &_udphdr))
+				hdr_len += sizeof(struct udphdr);
+		}
+
+		if (unlikely(shinfo->gso_type & SKB_GSO_DODGY)) {
+			int payload = skb->len - hdr_len;
+
+			/* Malicious packet. */
+			if (payload <= 0)
+				return;
+			gso_segs = DIV_ROUND_UP(payload, shinfo->gso_size);
+		}
+		qdisc_skb_cb(skb)->pkt_len += (gso_segs - 1) * hdr_len;
 	}
-	/* + transport layer */
-	if (likely(shinfo->gso_type & (SKB_GSO_TCPV4 | SKB_GSO_TCPV6))) {
-		const struct tcphdr *th;
-
-		/* A header in front of skb->data gives a negative offset. */
-		if ((int)hdr_len < 0 ||
-		    !pskb_may_pull(skb, hdr_len + sizeof(struct tcphdr)))
-			return SKB_DROP_REASON_SKB_BAD_GSO;
-
-		th = (const struct tcphdr *)(skb->data + hdr_len);
-		tlen = __tcp_hdrlen(th);
-		if (tlen < sizeof(*th))
-			return SKB_DROP_REASON_SKB_BAD_GSO;
-		hdr_len += tlen;
-		if (!pskb_may_pull(skb, hdr_len))
-			return SKB_DROP_REASON_SKB_BAD_GSO;
-	} else if (shinfo->gso_type & SKB_GSO_UDP_L4) {
-		if (!pskb_may_pull(skb, hdr_len + sizeof(struct udphdr)))
-			return SKB_DROP_REASON_SKB_BAD_GSO;
-		hdr_len += sizeof(struct udphdr);
-	}
-
-	/* prior pskb_may_pull() might have changed skb->head. */
-	shinfo = skb_shinfo(skb);
-	if (unlikely(shinfo->gso_type & SKB_GSO_DODGY)) {
-		int payload = skb->len - hdr_len;
-
-		/* Malicious packet. */
-		if (payload <= 0)
-			return SKB_DROP_REASON_SKB_BAD_GSO;
-		gso_segs = DIV_ROUND_UP(payload, shinfo->gso_size);
-	}
-	qdisc_skb_cb(skb)->pkt_len += (gso_segs - 1) * hdr_len;
-	return SKB_NOT_DROPPED_YET;
 }
 
 static int dev_qdisc_enqueue(struct sk_buff *skb, struct Qdisc *q,
@@ -4520,7 +4505,6 @@ int __dev_queue_xmit(struct sk_buff *skb, struct net_device *sb_dev)
 	struct Qdisc *q;
 	int rc = -ENOMEM;
 	bool again = false;
-	enum skb_drop_reason reason;
 
 	skb_reset_mac_header(skb);
 	skb_assert_len(skb);
@@ -4528,12 +4512,6 @@ int __dev_queue_xmit(struct sk_buff *skb, struct net_device *sb_dev)
 	if (unlikely(skb_shinfo(skb)->tx_flags & SKBTX_SCHED_TSTAMP))
 		__skb_tstamp_tx(skb, NULL, NULL, skb->sk, SCM_TSTAMP_SCHED);
 
-	reason = qdisc_pkt_len_init(skb);
-	if (unlikely(reason)) {
-		dev_core_stats_tx_dropped_inc(dev);
-		kfree_skb_reason(skb, reason);
-		return -EINVAL;
-	}
 	/* Disable soft irqs for various locks below. Also
 	 * stops preemption for RCU.
 	 */
@@ -4541,6 +4519,7 @@ int __dev_queue_xmit(struct sk_buff *skb, struct net_device *sb_dev)
 
 	skb_update_prio(skb);
 
+	qdisc_pkt_len_init(skb);
 	tcx_set_ingress(skb, false);
 #ifdef CONFIG_NET_EGRESS
 	if (static_branch_unlikely(&egress_needed_key)) {
@@ -5661,7 +5640,6 @@ static inline int nf_ingress(struct sk_buff *skb, struct packet_type **pt_prev,
 static int __netif_receive_skb_core(struct sk_buff **pskb, bool pfmemalloc,
 				    struct packet_type **ppt_prev)
 {
-	enum skb_drop_reason drop_reason = SKB_DROP_REASON_UNHANDLED_PROTO;
 	struct packet_type *ptype, *pt_prev;
 	rx_handler_func_t *rx_handler;
 	struct sk_buff *skb = *pskb;
@@ -5669,16 +5647,13 @@ static int __netif_receive_skb_core(struct sk_buff **pskb, bool pfmemalloc,
 	bool deliver_exact = false;
 	int ret = NET_RX_DROP;
 	__be16 type;
+	int flag = 0;
 
 	net_timestamp_check(!READ_ONCE(net_hotdata.tstamp_prequeue), skb);
 
 	trace_netif_receive_skb(skb);
 
 	orig_dev = skb->dev;
-	if (unlikely(skb_headroom(skb) > SKB_MAX_RX_HEADROOM)) {
-		drop_reason = SKB_DROP_REASON_SKB_RX_HEADROOM;
-		goto drop;
-	}
 
 	skb_reset_network_header(skb);
 	if (!skb_transport_header_was_set(skb))
@@ -5691,6 +5666,10 @@ another_round:
 	skb->skb_iif = skb->dev->ifindex;
 
 	__this_cpu_inc(softnet_data.processed);
+
+	trace_android_vh_dc_receive(skb, &flag);
+	if (flag != 0)
+		return NET_RX_DROP;
 
 	if (static_branch_unlikely(&generic_xdp_needed_key)) {
 		int ret2;
@@ -5856,7 +5835,7 @@ drop:
 			dev_core_stats_rx_dropped_inc(skb->dev);
 		else
 			dev_core_stats_rx_nohandler_inc(skb->dev);
-		kfree_skb_reason(skb, drop_reason);
+		kfree_skb_reason(skb, SKB_DROP_REASON_UNHANDLED_PROTO);
 		/* Jamal, now you will not able to escape explaining
 		 * me how you were going to use this. :-)
 		 */
@@ -10150,14 +10129,6 @@ atomic_t dev_unreg_count = ATOMIC_INIT(0);
 static void net_set_todo(struct net_device *dev)
 {
 	list_add_tail(&dev->todo_list, &net_todo_list);
-	atomic_inc(&dev_net(dev)->dev_unreg_pending);
-}
-
-/* Paired with net_set_todo(). @net must not be used after this call. */
-static void net_unreg_done(struct net *net)
-{
-	if (atomic_dec_and_test(&net->dev_unreg_pending))
-		wake_up(&netdev_unregistering_wq);
 }
 
 static netdev_features_t netdev_sync_upper_features(struct net_device *lower,
@@ -10551,8 +10522,7 @@ static int netif_alloc_netdev_queues(struct net_device *dev)
 
 	netdev_for_each_tx_queue(dev, netdev_init_one_queue, NULL);
 	spin_lock_init(&dev->tx_global_lock);
-	spin_lock_init(&dev->watchdog_lock);
-	dev->watchdog_ref_held = false;
+
 	return 0;
 }
 
@@ -10729,9 +10699,6 @@ int register_netdevice(struct net_device *dev)
 		dev->mpls_features |= NETIF_F_TSO_MANGLEID;
 	if (dev->hw_enc_features & NETIF_F_TSO)
 		dev->hw_enc_features |= NETIF_F_TSO_MANGLEID;
-
-	/* TSO_MANGLEID belongs in mangleid_features by definition */
-	dev->mangleid_features |= NETIF_F_TSO_MANGLEID;
 
 	/* Make NETIF_F_HIGHDMA inheritable to VLAN devices.
 	 */
@@ -11047,7 +11014,6 @@ void netdev_run_todo(void)
 		if (unlikely(dev->reg_state != NETREG_UNREGISTERING)) {
 			netdev_WARN(dev, "run_todo but not unregistering\n");
 			list_del(&dev->todo_list);
-			net_unreg_done(dev_net(dev));
 			continue;
 		}
 
@@ -11057,11 +11023,8 @@ void netdev_run_todo(void)
 
 	cnt = 0;
 	while (!list_empty(&list)) {
-		struct net *net;
-
 		dev = netdev_wait_allrefs_any(&list);
 		list_del(&dev->todo_list);
-		net = dev_net(dev);
 
 		/* paranoia */
 		BUG_ON(netdev_refcnt_read(dev) != 1);
@@ -11080,8 +11043,6 @@ void netdev_run_todo(void)
 
 		/* Free network device */
 		kobject_put(&dev->dev.kobj);
-
-		net_unreg_done(net);
 	}
 	if (cnt && atomic_sub_and_test(cnt, &dev_unreg_count))
 		wake_up(&netdev_unregistering_wq);
@@ -11203,20 +11164,6 @@ struct rtnl_link_stats64 *dev_get_stats(struct net_device *dev,
 {
 	const struct net_device_ops *ops = dev->netdev_ops;
 	const struct net_device_core_stats __percpu *p;
-
-	/*
-	 * IPv{4,6} and udp tunnels share common stat helpers and use
-	 * different stat type (NETDEV_PCPU_STAT_TSTATS vs
-	 * NETDEV_PCPU_STAT_DSTATS). Ensure the accounting is consistent.
-	 */
-	BUILD_BUG_ON(offsetof(struct pcpu_sw_netstats, rx_bytes) !=
-		     offsetof(struct pcpu_dstats, rx_bytes));
-	BUILD_BUG_ON(offsetof(struct pcpu_sw_netstats, rx_packets) !=
-		     offsetof(struct pcpu_dstats, rx_packets));
-	BUILD_BUG_ON(offsetof(struct pcpu_sw_netstats, tx_bytes) !=
-		     offsetof(struct pcpu_dstats, tx_bytes));
-	BUILD_BUG_ON(offsetof(struct pcpu_sw_netstats, tx_packets) !=
-		     offsetof(struct pcpu_dstats, tx_packets));
 
 	if (ops->ndo_get_stats64) {
 		memset(storage, 0, sizeof(*storage));
@@ -11776,7 +11723,6 @@ EXPORT_SYMBOL(unregister_netdev);
  *	      is already taken in the destination network namespace.
  *	@new_ifindex: If not zero, specifies device index in the target
  *	              namespace.
- *	@extack: netlink extended ack
  *
  *	This function shuts down a device interface and moves it
  *	to a new network namespace. On success 0 is returned, on
@@ -11786,10 +11732,9 @@ EXPORT_SYMBOL(unregister_netdev);
  */
 
 int __dev_change_net_namespace(struct net_device *dev, struct net *net,
-			       const char *pat, int new_ifindex,
-			       struct netlink_ext_ack *extack)
+			       const char *pat, int new_ifindex)
 {
-	struct netdev_name_node *name_node, *tmp;
+	struct netdev_name_node *name_node;
 	struct net *net_old = dev_net(dev);
 	char new_name[IFNAMSIZ] = {};
 	int err, new_nsid;
@@ -11798,16 +11743,12 @@ int __dev_change_net_namespace(struct net_device *dev, struct net *net,
 
 	/* Don't allow namespace local devices to be moved. */
 	err = -EINVAL;
-	if (dev->netns_immutable) {
-		NL_SET_ERR_MSG(extack, "The interface netns is immutable");
+	if (dev->netns_local)
 		goto out;
-	}
 
 	/* Ensure the device has been registered */
-	if (dev->reg_state != NETREG_REGISTERED) {
-		NL_SET_ERR_MSG(extack, "The interface isn't registered");
+	if (dev->reg_state != NETREG_REGISTERED)
 		goto out;
-	}
 
 	/* Get out if there is nothing todo */
 	err = 0;
@@ -11820,55 +11761,30 @@ int __dev_change_net_namespace(struct net_device *dev, struct net *net,
 	err = -EEXIST;
 	if (netdev_name_in_use(net, dev->name)) {
 		/* We get here if we can't use the current device name */
-		if (!pat) {
-			NL_SET_ERR_MSG(extack,
-				       "An interface with the same name exists in the target netns");
+		if (!pat)
 			goto out;
-		}
 		err = dev_prep_valid_name(net, dev, pat, new_name, EEXIST);
-		if (err < 0) {
-			NL_SET_ERR_MSG_FMT(extack,
-					   "Unable to use '%s' for the new interface name in the target netns",
-					   pat);
+		if (err < 0)
 			goto out;
-		}
 	}
 	/* Check that none of the altnames conflicts. */
 	err = -EEXIST;
-	netdev_for_each_altname_safe(dev, name_node, tmp) {
-		if (!netdev_name_in_use(net, name_node->name))
-			continue;
-
-		if (!check_net(net_old)) {
-			__netdev_name_node_alt_destroy(name_node);
-			continue;
-		}
-
-		NL_SET_ERR_MSG_FMT(extack,
-				   "An interface with the altname %s exists in the target netns",
-				   name_node->name);
-		goto out;
-	}
+	netdev_for_each_altname(dev, name_node)
+		if (netdev_name_in_use(net, name_node->name))
+			goto out;
 
 	/* Check that new_ifindex isn't used yet. */
 	if (new_ifindex) {
 		err = dev_index_reserve(net, new_ifindex);
-		if (err < 0) {
-			NL_SET_ERR_MSG_FMT(extack,
-					   "The ifindex %d is not available in the target netns",
-					   new_ifindex);
+		if (err < 0)
 			goto out;
-		}
 	} else {
 		/* If there is an ifindex conflict assign a new one */
 		err = dev_index_reserve(net, dev->ifindex);
 		if (err == -EBUSY)
 			err = dev_index_reserve(net, 0);
-		if (err < 0) {
-			NL_SET_ERR_MSG(extack,
-				       "Unable to allocate a new ifindex in the target netns");
+		if (err < 0)
 			goto out;
-		}
 		new_ifindex = err;
 	}
 
@@ -12285,6 +12201,7 @@ static struct pernet_operations __net_initdata netdev_net_ops = {
 
 static void __net_exit default_device_exit_net(struct net *net)
 {
+	struct netdev_name_node *name_node, *tmp;
 	struct net_device *dev, *aux;
 	/*
 	 * Push all migratable network devices back to the
@@ -12296,7 +12213,7 @@ static void __net_exit default_device_exit_net(struct net *net)
 		char fb_name[IFNAMSIZ];
 
 		/* Ignore unmoveable devices (i.e. loopback) */
-		if (dev->netns_immutable)
+		if (dev->netns_local)
 			continue;
 
 		/* Leave virtual devices for the generic cleanup */
@@ -12308,6 +12225,10 @@ static void __net_exit default_device_exit_net(struct net *net)
 		if (netdev_name_in_use(&init_net, fb_name))
 			snprintf(fb_name, IFNAMSIZ, "dev%%d");
 
+		netdev_for_each_altname_safe(dev, name_node, tmp)
+			if (netdev_name_in_use(&init_net, name_node->name))
+				__netdev_name_node_alt_destroy(name_node);
+
 		err = dev_change_net_namespace(dev, &init_net, fb_name);
 		if (err) {
 			pr_emerg("%s: failed to move %s to init_net: %d\n",
@@ -12315,17 +12236,6 @@ static void __net_exit default_device_exit_net(struct net *net)
 			BUG();
 		}
 	}
-}
-
-static bool __net_exit netns_dev_unreg_pending(const struct list_head *net_list)
-{
-	struct net *net;
-
-	list_for_each_entry(net, net_list, exit_list) {
-		if (atomic_read(&net->dev_unreg_pending))
-			return true;
-	}
-	return false;
 }
 
 static void __net_exit default_device_exit_batch(struct list_head *net_list)
@@ -12355,16 +12265,6 @@ static void __net_exit default_device_exit_batch(struct list_head *net_list)
 	}
 	unregister_netdevice_many(&dev_kill_list);
 	rtnl_unlock();
-
-	/* Devices of these netns unregistered from another context
-	 * (e.g. a veth whose peer was deleted) can still be waiting
-	 * in netdev_run_todo() for their last references, while
-	 * NETDEV_UNREGISTER is rebroadcast for them. Wait for them
-	 * before pernet exit handlers tear down the state used by
-	 * netdevice notifiers, and before the netns is freed.
-	 * No new unregistration can start: all devices are unlisted.
-	 */
-	wait_event(netdev_unregistering_wq, !netns_dev_unreg_pending(net_list));
 }
 
 static struct pernet_operations __net_initdata default_device_ops = {

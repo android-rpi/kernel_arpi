@@ -16,6 +16,7 @@
 
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
+#include <linux/cpufreq_times.h>
 #include <linux/cpu_cooling.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -30,13 +31,11 @@
 #include <linux/tick.h>
 #include <linux/units.h>
 #include <trace/events/power.h>
+#include <trace/hooks/cpufreq.h>
 
 static LIST_HEAD(cpufreq_policy_list);
 
 /* Macros to iterate over CPU policies */
-#define for_each_policy(__policy)	\
-	list_for_each_entry(__policy, &cpufreq_policy_list, policy_list)
-
 #define for_each_suitable_policy(__policy, __active)			 \
 	list_for_each_entry(__policy, &cpufreq_policy_list, policy_list) \
 		if ((__active) == !policy_is_inactive(__policy))
@@ -397,7 +396,9 @@ static void cpufreq_notify_transition(struct cpufreq_policy *policy,
 					 CPUFREQ_POSTCHANGE, freqs);
 
 		cpufreq_stats_record_transition(policy, freqs->new);
+		cpufreq_times_record_transition(policy, freqs->new);
 		policy->cur = freqs->new;
+		trace_android_rvh_cpufreq_transition(policy);
 	}
 }
 
@@ -538,18 +539,19 @@ void cpufreq_disable_fast_switch(struct cpufreq_policy *policy)
 EXPORT_SYMBOL_GPL(cpufreq_disable_fast_switch);
 
 static unsigned int __resolve_freq(struct cpufreq_policy *policy,
-				   unsigned int target_freq,
-				   unsigned int min, unsigned int max,
-				   unsigned int relation, unsigned int *idx_p)
+		unsigned int target_freq, unsigned int relation,
+		unsigned int *idx_p)
 {
 	unsigned int idx;
+	unsigned int old_target_freq = target_freq;
 
-	target_freq = clamp_val(target_freq, min, max);
+	target_freq = clamp_val(target_freq, policy->min, policy->max);
+	trace_android_vh_cpufreq_resolve_freq(policy, &target_freq, old_target_freq);
 
 	if (!policy->freq_table)
 		return target_freq;
 
-	idx = cpufreq_frequency_table_target(policy, target_freq, min, max, relation);
+	idx = cpufreq_frequency_table_target(policy, target_freq, relation);
 	if (idx_p)
 		*idx_p = idx;
 
@@ -570,21 +572,7 @@ static unsigned int __resolve_freq(struct cpufreq_policy *policy,
 unsigned int cpufreq_driver_resolve_freq(struct cpufreq_policy *policy,
 					 unsigned int target_freq)
 {
-	unsigned int min = READ_ONCE(policy->min);
-	unsigned int max = READ_ONCE(policy->max);
-
-	/*
-	 * If this function runs in parallel with cpufreq_set_policy(), it may
-	 * read policy->min before the update and policy->max after the update
-	 * or the other way around, so there is no ordering guarantee.
-	 *
-	 * Resolve this by always honoring the max (in case it comes from
-	 * thermal throttling or similar).
-	 */
-	if (unlikely(min > max))
-		min = max;
-
-	policy->cached_target_freq = __resolve_freq(policy, target_freq, min, max,
+	policy->cached_target_freq = __resolve_freq(policy, target_freq,
 						    CPUFREQ_RELATION_LE,
 						    &policy->cached_resolved_idx);
 	return policy->cached_target_freq;
@@ -746,8 +734,15 @@ static ssize_t show_##file_name				\
 	return sysfs_emit(buf, "%u\n", policy->object);	\
 }
 
+static ssize_t show_cpuinfo_max_freq(struct cpufreq_policy *policy, char *buf)
+{
+	unsigned int max_freq = policy->cpuinfo.max_freq;
+
+	trace_android_rvh_show_max_freq(policy, &max_freq);
+	return sprintf(buf, "%u\n", max_freq);
+}
+
 show_one(cpuinfo_min_freq, cpuinfo.min_freq);
-show_one(cpuinfo_max_freq, cpuinfo.max_freq);
 show_one(cpuinfo_transition_latency, cpuinfo.transition_latency);
 show_one(scaling_min_freq, min);
 show_one(scaling_max_freq, max);
@@ -1479,6 +1474,9 @@ static int cpufreq_policy_online(struct cpufreq_policy *policy,
 			goto out_destroy_policy;
 		}
 
+		trace_android_vh_cpufreq_online(policy);
+		trace_android_rvh_cpufreq_create_policy(policy);
+
 		blocking_notifier_call_chain(&cpufreq_policy_notifier_list,
 				CPUFREQ_CREATE_POLICY, policy);
 	}
@@ -1537,6 +1535,7 @@ static int cpufreq_policy_online(struct cpufreq_policy *policy,
 			goto out_destroy_policy;
 
 		cpufreq_stats_create_table(policy);
+		cpufreq_times_create_policy(policy);
 
 		write_lock_irqsave(&cpufreq_driver_lock, flags);
 		list_add(&policy->policy_list, &cpufreq_policy_list);
@@ -1957,14 +1956,6 @@ int cpufreq_generic_suspend(struct cpufreq_policy *policy)
 }
 EXPORT_SYMBOL(cpufreq_generic_suspend);
 
-static void cpufreq_suspend_policy(struct cpufreq_policy *policy)
-{
-	guard(cpufreq_policy_write)(policy);
-
-	cpufreq_stop_governor(policy);
-	policy->suspended = true;
-}
-
 /**
  * cpufreq_suspend() - Suspend CPUFreq governors.
  *
@@ -1987,8 +1978,11 @@ void cpufreq_suspend(void)
 	pr_debug("%s: Suspending Governors\n", __func__);
 
 	for_each_active_policy(policy) {
-		if (has_target())
-			cpufreq_suspend_policy(policy);
+		if (has_target()) {
+			down_write(&policy->rwsem);
+			cpufreq_stop_governor(policy);
+			up_write(&policy->rwsem);
+		}
 
 		if (cpufreq_driver->suspend && cpufreq_driver->suspend(policy))
 			pr_err("%s: Failed to suspend driver: %s\n", __func__,
@@ -2000,44 +1994,6 @@ suspend:
 	cpus_read_unlock();
 }
 
-static void cpufreq_resume_policy(struct cpufreq_policy *policy, bool start)
-{
-	down_write(&policy->rwsem);
-
-	if (!policy->suspended)
-		goto unlock;
-
-	policy->suspended = false;
-
-	if (policy_is_inactive(policy)) {
-		/*
-		 * The policy was active when it was suspended, so its governor
-		 * is still there.  Let the governor go.
-		 */
-		cpufreq_exit_governor(policy);
-		goto unlock;
-	}
-
-	if (!start)
-		goto unlock;
-
-	/*
-	 * Force executing the driver .target() callback, if present, in the
-	 * next invocation of __cpufreq_driver_target() in case policy->cur has
-	 * become stale while suspended, but do it only for drivers without a
-	 * .get() callback for which cpufreq_verify_current_freq() is a NOP.
-	 */
-	if (cpufreq_driver->target && !cpufreq_driver->get)
-		policy->force_target = true;
-
-	if (cpufreq_start_governor(policy))
-		pr_err("%s: Failed to start governor for CPU%u's policy\n",
-		       __func__, policy->cpu);
-
-unlock:
-	up_write(&policy->rwsem);
-}
-
 /**
  * cpufreq_resume() - Resume CPUFreq governors.
  *
@@ -2047,11 +2003,10 @@ unlock:
 void cpufreq_resume(void)
 {
 	struct cpufreq_policy *policy;
+	int ret;
 
 	if (!cpufreq_driver)
 		return;
-
-	guard(cpus_read_lock)();
 
 	if (unlikely(!cpufreq_suspended))
 		return;
@@ -2063,18 +2018,19 @@ void cpufreq_resume(void)
 
 	pr_debug("%s: Resuming Governors\n", __func__);
 
-	for_each_policy(policy) {
-		int ret = 0;
+	for_each_active_policy(policy) {
+		if (cpufreq_driver->resume && cpufreq_driver->resume(policy)) {
+			pr_err("%s: Failed to resume driver: %s\n", __func__,
+				cpufreq_driver->name);
+		} else if (has_target()) {
+			down_write(&policy->rwsem);
+			ret = cpufreq_start_governor(policy);
+			up_write(&policy->rwsem);
 
-		if (cpufreq_driver->resume && !policy_is_inactive(policy)) {
-			ret = cpufreq_driver->resume(policy);
 			if (ret)
-				pr_err("%s: Failed to resume driver: %s\n", __func__,
-				       cpufreq_driver->name);
+				pr_err("%s: Failed to start governor for CPU%u's policy\n",
+				       __func__, policy->cpu);
 		}
-
-		if (has_target())
-			cpufreq_resume_policy(policy, ret == 0);
 	}
 }
 
@@ -2242,9 +2198,11 @@ unsigned int cpufreq_driver_fast_switch(struct cpufreq_policy *policy,
 					unsigned int target_freq)
 {
 	unsigned int freq;
+	unsigned int old_target_freq = target_freq;
 	int cpu;
 
 	target_freq = clamp_val(target_freq, policy->min, policy->max);
+	trace_android_vh_cpufreq_fast_switch(policy, &target_freq, old_target_freq);
 	freq = cpufreq_driver->fast_switch(policy, target_freq);
 
 	if (!freq)
@@ -2254,6 +2212,8 @@ unsigned int cpufreq_driver_fast_switch(struct cpufreq_policy *policy,
 	arch_set_freq_scale(policy->related_cpus, freq,
 			    arch_scale_freq_ref(policy->cpu));
 	cpufreq_stats_record_transition(policy, freq);
+	cpufreq_times_record_transition(policy, freq);
+	trace_android_rvh_cpufreq_transition(policy);
 
 	if (trace_cpu_frequency_enabled()) {
 		for_each_cpu(cpu, policy->cpus)
@@ -2400,22 +2360,22 @@ int __cpufreq_driver_target(struct cpufreq_policy *policy,
 	if (cpufreq_disabled())
 		return -ENODEV;
 
-	target_freq = __resolve_freq(policy, target_freq, policy->min,
-				     policy->max, relation, &idx);
+	target_freq = __resolve_freq(policy, target_freq, relation, &idx);
+
+	trace_android_vh_cpufreq_target(policy, &target_freq, old_target_freq);
 
 	pr_debug("target for CPU %u: %u kHz, relation %u, requested %u kHz\n",
 		 policy->cpu, target_freq, relation, old_target_freq);
 
 	/*
-	 * Unless invoking the target callback is forced, skip the update if the
-	 * frequency is not really changing.
+	 * This might look like a redundant call as we are checking it again
+	 * after finding index. But it is left intentionally for cases where
+	 * exactly same freq is called again and so we can save on few function
+	 * calls.
 	 */
-	if (policy->force_target) {
-		/* Avoid forcing the driver callback unnecessarily next time. */
-		policy->force_target = false;
-	} else if (target_freq == policy->cur) {
+	if (target_freq == policy->cur &&
+	    !(cpufreq_driver->flags & CPUFREQ_NEED_UPDATE_LIMITS))
 		return 0;
-	}
 
 	if (cpufreq_driver->target) {
 		/*
@@ -2458,17 +2418,12 @@ __weak struct cpufreq_governor *cpufreq_fallback_governor(void)
 	return NULL;
 }
 
-static bool cpufreq_is_suspended(struct cpufreq_policy *policy)
-{
-	return cpufreq_suspended || policy->suspended;
-}
-
 static int cpufreq_init_governor(struct cpufreq_policy *policy)
 {
 	int ret;
 
-	/* Don't start any governor operations for suspended policies. */
-	if (cpufreq_is_suspended(policy))
+	/* Don't start any governor operations if we are entering suspend */
+	if (cpufreq_suspended)
 		return 0;
 	/*
 	 * Governor might not be initiated here if ACPI _PPC changed
@@ -2511,7 +2466,7 @@ static int cpufreq_init_governor(struct cpufreq_policy *policy)
 
 static void cpufreq_exit_governor(struct cpufreq_policy *policy)
 {
-	if (cpufreq_is_suspended(policy) || !policy->governor)
+	if (cpufreq_suspended || !policy->governor)
 		return;
 
 	pr_debug("%s: for CPU %u\n", __func__, policy->cpu);
@@ -2526,7 +2481,7 @@ int cpufreq_start_governor(struct cpufreq_policy *policy)
 {
 	int ret;
 
-	if (cpufreq_is_suspended(policy))
+	if (cpufreq_suspended)
 		return 0;
 
 	if (!policy->governor)
@@ -2551,7 +2506,7 @@ int cpufreq_start_governor(struct cpufreq_policy *policy)
 
 void cpufreq_stop_governor(struct cpufreq_policy *policy)
 {
-	if (cpufreq_is_suspended(policy) || !policy->governor)
+	if (cpufreq_suspended || !policy->governor)
 		return;
 
 	pr_debug("%s: for CPU %u\n", __func__, policy->cpu);
@@ -2562,7 +2517,7 @@ void cpufreq_stop_governor(struct cpufreq_policy *policy)
 
 static void cpufreq_governor_limits(struct cpufreq_policy *policy)
 {
-	if (cpufreq_is_suspended(policy) || !policy->governor)
+	if (cpufreq_suspended || !policy->governor)
 		return;
 
 	pr_debug("%s: for CPU %u\n", __func__, policy->cpu);
@@ -2707,10 +2662,8 @@ static int cpufreq_set_policy(struct cpufreq_policy *policy,
 			      struct cpufreq_governor *new_gov,
 			      unsigned int new_pol)
 {
-	bool need_update_limits = cpufreq_driver->flags & CPUFREQ_NEED_UPDATE_LIMITS;
 	struct cpufreq_policy_data new_data;
 	struct cpufreq_governor *old_gov;
-	unsigned int freq;
 	int ret;
 
 	memcpy(&new_data.cpuinfo, &policy->cpuinfo, sizeof(policy->cpuinfo));
@@ -2738,28 +2691,11 @@ static int cpufreq_set_policy(struct cpufreq_policy *policy,
 	 * Resolve policy min/max to available frequencies. It ensures
 	 * no frequency resolution will neither overshoot the requested maximum
 	 * nor undershoot the requested minimum.
-	 *
-	 * Avoid storing intermediate values in policy->max or policy->min and
-	 * compiler optimizations around them because they may be accessed
-	 * concurrently by cpufreq_driver_resolve_freq() during the update.
 	 */
-	freq = __resolve_freq(policy, new_data.max, new_data.min, new_data.max,
-			      CPUFREQ_RELATION_H, NULL);
-	if (freq != policy->max) {
-		WRITE_ONCE(policy->max, freq);
-		if (need_update_limits)
-			policy->force_target = true;
-	}
-
-	freq = __resolve_freq(policy, new_data.min, new_data.min, new_data.max,
-			      CPUFREQ_RELATION_L, NULL);
-	freq = min(freq, policy->max);
-	if (freq != policy->min) {
-		WRITE_ONCE(policy->min, freq);
-		if (need_update_limits)
-			policy->force_target = true;
-	}
-
+	policy->min = new_data.min;
+	policy->max = new_data.max;
+	policy->min = __resolve_freq(policy, policy->min, CPUFREQ_RELATION_L, NULL);
+	policy->max = __resolve_freq(policy, policy->max, CPUFREQ_RELATION_H, NULL);
 	trace_cpu_frequency_limits(policy);
 
 	cpufreq_update_pressure(policy);
@@ -2821,6 +2757,7 @@ static int cpufreq_set_policy(struct cpufreq_policy *policy,
 
 	return ret;
 }
+EXPORT_TRACEPOINT_SYMBOL_GPL(cpu_frequency_limits);
 
 /**
  * cpufreq_update_policy - Re-evaluate an existing cpufreq policy.
@@ -2843,8 +2780,7 @@ void cpufreq_update_policy(unsigned int cpu)
 	 * -> ask driver for current freq and notify governors about a change
 	 */
 	if (cpufreq_driver->get && has_target() &&
-	    (cpufreq_is_suspended(policy) ||
-	     WARN_ON(!cpufreq_verify_current_freq(policy, false))))
+	    (cpufreq_suspended || WARN_ON(!cpufreq_verify_current_freq(policy, false))))
 		goto unlock;
 
 	refresh_frequency_limits(policy);

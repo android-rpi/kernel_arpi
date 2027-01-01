@@ -25,6 +25,9 @@
 #include <linux/uio.h>
 #include <linux/delay.h>
 #include <linux/bitops.h>
+#include <linux/android_kabi.h>
+ANDROID_KABI_DECLONLY(trace_eval_map);
+#include <trace/hooks/sound.h>
 
 #include "pcm_local.h"
 
@@ -1467,11 +1470,16 @@ static int snd_pcm_pre_start(struct snd_pcm_substream *substream,
 			     snd_pcm_state_t state)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
+	bool no_buffer = false;
 	if (runtime->state != SNDRV_PCM_STATE_PREPARED)
 		return -EBADFD;
 	if (atomic_read(&runtime->buffer_accessing) < 0)
 		return -EBADFD; /* during hw_params, hw_free or prepare */
+
+	trace_android_vh_snd_pcm_check_no_buffer(substream, &no_buffer);
+
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
+	    !no_buffer &&
 	    !snd_pcm_playback_data(substream))
 		return -EPIPE;
 	runtime->trigger_tstamp_latched = false;
@@ -2175,6 +2183,9 @@ static int snd_pcm_drain(struct snd_pcm_substream *substream,
 	for (;;) {
 		long tout;
 		struct snd_pcm_runtime *to_check;
+		unsigned int drain_rate;
+		snd_pcm_uframes_t drain_bufsz;
+		bool drain_no_period_wakeup;
 
 		if (signal_pending(current)) {
 			result = -ERESTARTSYS;
@@ -2189,35 +2200,45 @@ static int snd_pcm_drain(struct snd_pcm_substream *substream,
 			runtime = s->runtime;
 			if (runtime->state == SNDRV_PCM_STATE_DRAINING) {
 				to_check = runtime;
-				/* pin the draining substream */
-				snd_refcount_get(&to_check->refcnt);
-
-				init_wait_entry(&wait, 0);
-				prepare_to_wait(&to_check->sleep, &wait,
-						TASK_INTERRUPTIBLE);
-				if (to_check->no_period_wakeup) {
-					tout = MAX_SCHEDULE_TIMEOUT;
-				} else {
-					tout = 100;
-					if (to_check->rate) {
-						long t = to_check->buffer_size *
-							1100 / to_check->rate;
-						tout = max(t, tout);
-					}
-					tout = msecs_to_jiffies(tout);
-				}
 				break;
 			}
 		}
 		snd_pcm_group_unref(group, substream);
 		if (!to_check)
 			break; /* all drained */
+		/*
+		 * Cache the runtime fields needed after unlock.
+		 * A concurrent close() on the linked stream may free
+		 * its runtime via snd_pcm_detach_substream() once we
+		 * release the stream lock below.
+		 */
+		drain_no_period_wakeup = to_check->no_period_wakeup;
+		drain_rate = to_check->rate;
+		drain_bufsz = to_check->buffer_size;
+		init_wait_entry(&wait, 0);
+		prepare_to_wait(&to_check->sleep, &wait, TASK_INTERRUPTIBLE);
 		snd_pcm_stream_unlock_irq(substream);
+		if (drain_no_period_wakeup)
+			tout = MAX_SCHEDULE_TIMEOUT;
+		else {
+			tout = 100;
+			if (drain_rate) {
+				long t = drain_bufsz * 1100 / drain_rate;
+				tout = max(t, tout);
+			}
+			tout = msecs_to_jiffies(tout);
+		}
 		tout = schedule_timeout(tout);
+
 		snd_pcm_stream_lock_irq(substream);
-		finish_wait(&to_check->sleep, &wait);
-		/* unpin the draining substream again now */
-		snd_refcount_put(&to_check->refcnt);
+		group = snd_pcm_stream_group_ref(substream);
+		snd_pcm_group_for_each_entry(s, substream) {
+			if (s->runtime == to_check) {
+				finish_wait(&to_check->sleep, &wait);
+				break;
+			}
+		}
+		snd_pcm_group_unref(group, substream);
 
 		if (card->shutdown) {
 			result = -ENODEV;
@@ -2769,7 +2790,6 @@ void snd_pcm_release_substream(struct snd_pcm_substream *substream)
 
 	snd_pcm_drop(substream);
 	if (substream->hw_opened) {
-		snd_refcount_sync(&substream->runtime->refcnt);
 		if (substream->runtime->state != SNDRV_PCM_STATE_OPEN)
 			do_hw_free(substream);
 		substream->ops->close(substream);

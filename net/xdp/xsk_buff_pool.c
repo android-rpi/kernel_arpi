@@ -53,7 +53,6 @@ int xp_alloc_tx_descs(struct xsk_buff_pool *pool, struct xdp_sock *xs,
 	if (!pool->tx_descs)
 		return -ENOMEM;
 
-	pool->tx_descs_nentries = nentries;
 	return 0;
 }
 
@@ -108,7 +107,8 @@ struct xsk_buff_pool *xp_create_and_assign_umem(struct xdp_sock *xs,
 		xskb = &pool->heads[i];
 		xskb->pool = pool;
 		xskb->xdp.frame_sz = umem->chunk_size - umem->headroom;
-		INIT_LIST_HEAD(&xskb->list_node);
+		INIT_LIST_HEAD(&xskb->free_list_node);
+		INIT_LIST_HEAD(&xskb->xskb_list_node);
 		if (pool->unaligned)
 			pool->free_heads[i] = xskb;
 		else
@@ -207,11 +207,6 @@ int xp_assign_dev(struct xsk_buff_pool *pool,
 	pool->cached_need_wakeup = XDP_WAKEUP_TX;
 
 	dev_hold(netdev);
-	/*
-	 * Socket removal precedes the final pool put. Keep the pool visible to
-	 * NETDEV_UNREGISTER even while release work is waiting for process thaw.
-	 */
-	hlist_add_head(&pool->dev_node, &netdev->xsk_pools);
 
 	if (force_copy)
 		/* For copy-mode, we are done. */
@@ -272,8 +267,6 @@ err_unreg_pool:
 	if (err) {
 		pool->umem->flags = umem_flags;
 		xsk_clear_pool_at_qid(netdev, queue_id);
-		hlist_del(&pool->dev_node);
-		pool->netdev = NULL;
 		dev_put(netdev);
 	}
 	return err;
@@ -300,35 +293,15 @@ int xp_assign_dev_shared(struct xsk_buff_pool *pool, struct xdp_sock *umem_xs,
 	return xp_assign_dev(pool, dev, queue_id, flags);
 }
 
-static void __xp_clear_dev(struct xsk_buff_pool *pool)
-{
-	struct net_device *netdev = pool->netdev;
-
-	ASSERT_RTNL();
-	xp_disable_drv_zc(pool);
-	xsk_clear_pool_at_qid(netdev, pool->queue_id);
-	hlist_del(&pool->dev_node);
-	pool->netdev = NULL;
-	dev_put(netdev);
-}
-
 void xp_clear_dev(struct xsk_buff_pool *pool)
 {
-	struct net_device *netdev = pool->netdev;
-
-	if (!netdev)
+	if (!pool->netdev)
 		return;
 
-	__xp_clear_dev(pool);
-}
-
-void xp_clear_dev_all(struct net_device *dev)
-{
-	struct xsk_buff_pool *pool;
-	struct hlist_node *next;
-
-	hlist_for_each_entry_safe(pool, next, &dev->xsk_pools, dev_node)
-		__xp_clear_dev(pool);
+	xp_disable_drv_zc(pool);
+	xsk_clear_pool_at_qid(pool->netdev, pool->queue_id);
+	dev_put(pool->netdev);
+	pool->netdev = NULL;
 }
 
 static void xp_release_deferred(struct work_struct *work)
@@ -366,11 +339,7 @@ bool xp_put_pool(struct xsk_buff_pool *pool)
 
 	if (refcount_dec_and_test(&pool->users)) {
 		INIT_WORK(&pool->work, xp_release_deferred);
-		/*
-		 * Teardown calls ndo_bpf(), which may need powered hardware.
-		 * RTNL alone does not exclude the device's system PM callbacks.
-		 */
-		queue_work(system_freezable_wq, &pool->work);
+		schedule_work(&pool->work);
 		return true;
 	}
 
@@ -479,10 +448,8 @@ static int xp_init_dma_info(struct xsk_buff_pool *pool, struct xsk_dma_map *dma_
 
 		for (i = 0; i < pool->heads_cnt; i++) {
 			struct xdp_buff_xsk *xskb = &pool->heads[i];
-			u64 orig_addr;
 
-			orig_addr = xskb->xdp.data_hard_start - pool->addrs - pool->headroom;
-			xp_init_xskb_dma(xskb, pool, dma_map->dma_pages, orig_addr);
+			xp_init_xskb_dma(xskb, pool, dma_map->dma_pages, xskb->orig_addr);
 		}
 	}
 
@@ -614,8 +581,8 @@ struct xdp_buff *xp_alloc(struct xsk_buff_pool *pool)
 	} else {
 		pool->free_list_cnt--;
 		xskb = list_first_entry(&pool->free_list, struct xdp_buff_xsk,
-					list_node);
-		list_del_init(&xskb->list_node);
+					free_list_node);
+		list_del_init(&xskb->free_list_node);
 	}
 
 	xskb->xdp.data = xskb->xdp.data_hard_start + XDP_PACKET_HEADROOM;
@@ -681,8 +648,8 @@ static u32 xp_alloc_reused(struct xsk_buff_pool *pool, struct xdp_buff **xdp, u3
 
 	i = nb_entries;
 	while (i--) {
-		xskb = list_first_entry(&pool->free_list, struct xdp_buff_xsk, list_node);
-		list_del_init(&xskb->list_node);
+		xskb = list_first_entry(&pool->free_list, struct xdp_buff_xsk, free_list_node);
+		list_del_init(&xskb->free_list_node);
 
 		*xdp = &xskb->xdp;
 		xdp++;
@@ -752,11 +719,11 @@ EXPORT_SYMBOL(xp_can_alloc);
 
 void xp_free(struct xdp_buff_xsk *xskb)
 {
-	if (!list_empty(&xskb->list_node))
+	if (!list_empty(&xskb->free_list_node))
 		return;
 
 	xskb->pool->free_list_cnt++;
-	list_add(&xskb->list_node, &xskb->pool->free_list);
+	list_add(&xskb->free_list_node, &xskb->pool->free_list);
 }
 EXPORT_SYMBOL(xp_free);
 

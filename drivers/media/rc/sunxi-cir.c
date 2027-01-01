@@ -361,7 +361,9 @@ static int sunxi_ir_probe(struct platform_device *pdev)
 	return 0;
 
 exit_unregister_dev:
+	/* ANDROID: rc_unregister_device() also frees ir->rc in this tree */
 	rc_unregister_device(ir->rc);
+	return ret;
 
 exit_free_dev:
 	rc_free_device(ir->rc);
@@ -375,7 +377,6 @@ static void sunxi_ir_remove(struct platform_device *pdev)
 
 	rc_unregister_device(ir->rc);
 	sunxi_ir_hw_exit(&pdev->dev);
-	rc_free_device(ir->rc);
 }
 
 static void sunxi_ir_shutdown(struct platform_device *pdev)

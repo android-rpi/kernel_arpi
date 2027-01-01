@@ -46,7 +46,6 @@
 #include <linux/slab.h>
 #include <linux/file.h>
 #include <linux/unaligned.h>
-#include <net/gso.h>
 #include <net/slhc_vj.h>
 #include <linux/atomic.h>
 #include <linux/refcount.h>
@@ -814,9 +813,7 @@ static long ppp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case PPPIOCSMRU:
 		if (get_user(val, p))
 			break;
-		ppp_recv_lock(ppp);
 		ppp->mru = val;
-		ppp_recv_unlock(ppp);
 		err = 0;
 		break;
 
@@ -837,9 +834,7 @@ static long ppp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		break;
 
 	case PPPIOCGFLAGS:
-		ppp_lock(ppp);
 		val = ppp->flags | ppp->xstate | ppp->rstate;
-		ppp_unlock(ppp);
 		if (put_user(val, p))
 			break;
 		err = 0;
@@ -863,7 +858,7 @@ static long ppp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case PPPIOCSDEBUG:
 		if (get_user(val, p))
 			break;
-		WRITE_ONCE(ppp->debug, val);
+		ppp->debug = val;
 		err = 0;
 		break;
 
@@ -874,16 +869,16 @@ static long ppp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		break;
 
 	case PPPIOCGIDLE32:
-		idle32.xmit_idle = max(0L, (long)(jiffies - READ_ONCE(ppp->last_xmit))) / HZ;
-		idle32.recv_idle = max(0L, (long)(jiffies - READ_ONCE(ppp->last_recv))) / HZ;
-		if (copy_to_user(argp, &idle32, sizeof(idle32)))
+                idle32.xmit_idle = (jiffies - ppp->last_xmit) / HZ;
+                idle32.recv_idle = (jiffies - ppp->last_recv) / HZ;
+                if (copy_to_user(argp, &idle32, sizeof(idle32)))
 			break;
 		err = 0;
 		break;
 
 	case PPPIOCGIDLE64:
-		idle64.xmit_idle = max(0L, (long)(jiffies - READ_ONCE(ppp->last_xmit))) / HZ;
-		idle64.recv_idle = max(0L, (long)(jiffies - READ_ONCE(ppp->last_recv))) / HZ;
+		idle64.xmit_idle = (jiffies - ppp->last_xmit) / HZ;
+		idle64.recv_idle = (jiffies - ppp->last_recv) / HZ;
 		if (copy_to_user(argp, &idle64, sizeof(idle64)))
 			break;
 		err = 0;
@@ -924,7 +919,7 @@ static long ppp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			if (copy_to_user(argp, &npi, sizeof(npi)))
 				break;
 		} else {
-			WRITE_ONCE(ppp->npmode[i], npi.mode);
+			ppp->npmode[i] = npi.mode;
 			/* we may be able to transmit more packets now (??) */
 			netif_wake_queue(ppp->dev);
 		}
@@ -1459,7 +1454,7 @@ ppp_start_xmit(struct sk_buff *skb, struct net_device *dev)
 		goto outf;
 
 	/* Drop, accept or reject the packet */
-	switch (READ_ONCE(ppp->npmode[npi])) {
+	switch (ppp->npmode[npi]) {
 	case NPMODE_PASS:
 		break;
 	case NPMODE_QUEUE:
@@ -1641,8 +1636,6 @@ static void ppp_setup(struct net_device *dev)
 	dev->flags = IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST;
 	dev->priv_destructor = ppp_dev_priv_destructor;
 	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
-	dev->features = NETIF_F_SG | NETIF_F_FRAGLIST;
-	dev->hw_features = dev->features;
 	netif_keep_dst(dev);
 }
 
@@ -1707,10 +1700,6 @@ pad_compress_skb(struct ppp *ppp, struct sk_buff *skb)
 		ppp->xcomp->comp_extra + ppp->dev->hard_header_len;
 	int compressor_skb_size = ppp->dev->mtu +
 		ppp->xcomp->comp_extra + PPP_HDRLEN;
-
-	if (skb_linearize(skb))
-		return NULL;
-
 	new_skb = alloc_skb(new_skb_size, GFP_ATOMIC);
 	if (!new_skb) {
 		if (net_ratelimit())
@@ -1774,7 +1763,7 @@ ppp_send_frame(struct ppp *ppp, struct sk_buff *skb)
 		*(__be16 *)skb_push(skb, 2) = htons(PPP_FILTER_OUTBOUND_TAG);
 		if (ppp->pass_filter &&
 		    bpf_prog_run(ppp->pass_filter, skb) == 0) {
-			if (READ_ONCE(ppp->debug) & 1)
+			if (ppp->debug & 1)
 				netdev_printk(KERN_DEBUG, ppp->dev,
 					      "PPP: outbound frame "
 					      "not passed\n");
@@ -1784,11 +1773,11 @@ ppp_send_frame(struct ppp *ppp, struct sk_buff *skb)
 		/* if this packet passes the active filter, record the time */
 		if (!(ppp->active_filter &&
 		      bpf_prog_run(ppp->active_filter, skb) == 0))
-			WRITE_ONCE(ppp->last_xmit, jiffies);
+			ppp->last_xmit = jiffies;
 		skb_pull(skb, 2);
 #else
 		/* for data packets, record the time */
-		WRITE_ONCE(ppp->last_xmit, jiffies);
+		ppp->last_xmit = jiffies;
 #endif /* CONFIG_PPP_FILTER */
 	}
 
@@ -1798,10 +1787,6 @@ ppp_send_frame(struct ppp *ppp, struct sk_buff *skb)
 	case PPP_IP:
 		if (!ppp->vj || (ppp->flags & SC_COMP_TCP) == 0)
 			break;
-
-		if (skb_linearize(skb))
-			goto drop;
-
 		/* try to do VJ TCP header compression */
 		new_skb = alloc_skb(skb->len + ppp->dev->hard_header_len - 2,
 				    GFP_ATOMIC);
@@ -1899,26 +1884,19 @@ ppp_push(struct ppp *ppp)
 	}
 
 	if ((ppp->flags & SC_MULTILINK) == 0) {
-		struct ppp_channel *chan;
 		/* not doing multilink: send it down the first channel */
 		list = list->next;
 		pch = list_entry(list, struct channel, clist);
 
 		spin_lock(&pch->downl);
-		chan = pch->chan;
-		if (unlikely(!chan || (!chan->direct_xmit && skb_linearize(skb)))) {
-			/* channel got unregistered, or it requires a linear
-			 * skb but linearization failed
-			 */
+		if (pch->chan) {
+			if (pch->chan->ops->start_xmit(pch->chan, skb))
+				ppp->xmit_pending = NULL;
+		} else {
+			/* channel got unregistered */
 			kfree_skb(skb);
 			ppp->xmit_pending = NULL;
-			goto out;
 		}
-
-		if (chan->ops->start_xmit(chan, skb))
-			ppp->xmit_pending = NULL;
-
-out:
 		spin_unlock(&pch->downl);
 		return;
 	}
@@ -2003,8 +1981,6 @@ static int ppp_mp_explode(struct ppp *ppp, struct sk_buff *skb)
 		return 0; /* can't take now, leave it in xmit_pending */
 
 	/* Do protocol field compression */
-	if (skb_linearize(skb))
-		goto err_linearize;
 	p = skb->data;
 	len = skb->len;
 	if (*p == 0 && mp_protocol_compress) {
@@ -2163,8 +2139,7 @@ static int ppp_mp_explode(struct ppp *ppp, struct sk_buff *skb)
 
  noskb:
 	spin_unlock(&pch->downl);
- err_linearize:
-	if (READ_ONCE(ppp->debug) & 1)
+	if (ppp->debug & 1)
 		netdev_err(ppp->dev, "PPP: no memory (fragment)\n");
 	++ppp->dev->stats.tx_errors;
 	++ppp->nxseq;
@@ -2247,7 +2222,7 @@ ppp_do_recv(struct ppp *ppp, struct sk_buff *skb, struct channel *pch)
  */
 static void __ppp_decompress_proto(struct sk_buff *skb)
 {
-	if (ppp_skb_is_compressed_proto(skb))
+	if (skb->data[0] & 0x01)
 		*(u8 *)skb_push(skb, 1) = 0x00;
 }
 
@@ -2275,73 +2250,6 @@ static bool ppp_decompress_proto(struct sk_buff *skb)
 	return pskb_may_pull(skb, 2);
 }
 
-#define PPP_BRIDGE_GSO_TYPES (SKB_GSO_TCPV4 | SKB_GSO_TCPV6 |		\
-			      SKB_GSO_TCP_ECN |					\
-			      SKB_GSO_TCP_FIXEDID | SKB_GSO_UDP_L4 |	\
-			      SKB_GSO_FRAGLIST | SKB_GSO_DODGY)
-
-/* Segment a GSO packet (built by PPPoE GRO, or injected with a
- * virtio_net_hdr) before sending it to a bridged channel that does
- * not accept GSO packets.
- * skb->data points to the PPP protocol field, which is replicated
- * in front of each segment.
- * Returns a list of segments, or NULL if the packet was dropped.
- */
-static struct sk_buff *ppp_bridge_gso_segment(struct sk_buff *skb,
-					      netdev_features_t features)
-{
-	struct sk_buff *segs;
-
-	/* skb->dev is NULL here (cleared by __sk_receive_skb() for PPPoE),
-	 * and some GSO handlers (tunnels, IPv6 UFO) dereference it.
-	 */
-	if (skb->encapsulation ||
-	    (skb_shinfo(skb)->gso_type & ~PPP_BRIDGE_GSO_TYPES))
-		goto drop;
-
-	if (!pskb_may_pull(skb, PPP_PROTO_LEN))
-		goto drop;
-
-	switch (get_unaligned((__be16 *)skb->data)) {
-	case htons(PPP_IP):
-		skb->protocol = htons(ETH_P_IP);
-		break;
-	case htons(PPP_IPV6):
-		skb->protocol = htons(ETH_P_IPV6);
-		break;
-	default:
-		goto drop;
-	}
-	skb_set_network_header(skb, PPP_PROTO_LEN);
-
-	/* No checksum offload: skb_segment() computes the checksums. */
-	segs = skb_gso_segment(skb, features);
-	if (IS_ERR_OR_NULL(segs))
-		goto drop;
-
-	consume_skb(skb);
-	return segs;
-
-drop:
-	kfree_skb(skb);
-	return NULL;
-}
-
-static void ppp_bridge_xmit(struct ppp_channel *chan, struct sk_buff *skb)
-{
-	if (!chan->direct_xmit && skb_linearize(skb))
-		goto drop;
-
-	if (!chan->xmit_offload && skb->ip_summed == CHECKSUM_PARTIAL &&
-	    skb_csum_hwoffload_help(skb, 0))
-		goto drop;
-
-	if (chan->ops->start_xmit(chan, skb))
-		return;
-drop:
-	kfree_skb(skb);
-}
-
 /* Attempt to handle a frame via. a bridged channel, if one exists.
  * If the channel is bridged, the frame is consumed by the bridge.
  * If not, the caller must handle the frame by normal recv mechanisms.
@@ -2349,8 +2257,6 @@ drop:
  */
 static bool ppp_channel_bridge_input(struct channel *pch, struct sk_buff *skb)
 {
-	struct sk_buff *segs, *next;
-	struct ppp_channel *chan;
 	struct channel *pchb;
 
 	rcu_read_lock();
@@ -2366,29 +2272,8 @@ static bool ppp_channel_bridge_input(struct channel *pch, struct sk_buff *skb)
 	}
 
 	skb_scrub_packet(skb, !net_eq(pch->chan_net, pchb->chan_net));
-
-	/* Receive paths such as L2TP pull headers without updating
-	 * the checksum state: drop a stale CHECKSUM_PARTIAL state
-	 * pointing before skb->data, as skb_postpull_rcsum() does.
-	 */
-	if (skb->ip_summed == CHECKSUM_PARTIAL &&
-	    skb_checksum_start_offset(skb) < 0)
-		skb->ip_summed = CHECKSUM_NONE;
-
-	chan = pchb->chan;
-	if (!chan->xmit_offload && skb_is_gso(skb)) {
-		/* Channels needing linear packets get linear segments,
-		 * others keep references to the original pages.
-		 */
-		segs = ppp_bridge_gso_segment(skb, chan->direct_xmit ?
-						   NETIF_F_SG : 0);
-		skb_list_walk_safe(segs, skb, next) {
-			skb_mark_not_on_list(skb);
-			ppp_bridge_xmit(chan, skb);
-		}
-	} else {
-		ppp_bridge_xmit(chan, skb);
-	}
+	if (!pchb->chan->ops->start_xmit(pchb->chan, skb))
+		kfree_skb(skb);
 
 outl:
 	spin_unlock_bh(&pchb->downl);
@@ -2600,7 +2485,7 @@ ppp_receive_nonmp_frame(struct ppp *ppp, struct sk_buff *skb)
 			*(__be16 *)skb_push(skb, 2) = htons(PPP_FILTER_INBOUND_TAG);
 			if (ppp->pass_filter &&
 			    bpf_prog_run(ppp->pass_filter, skb) == 0) {
-				if (READ_ONCE(ppp->debug) & 1)
+				if (ppp->debug & 1)
 					netdev_printk(KERN_DEBUG, ppp->dev,
 						      "PPP: inbound frame "
 						      "not passed\n");
@@ -2609,14 +2494,14 @@ ppp_receive_nonmp_frame(struct ppp *ppp, struct sk_buff *skb)
 			}
 			if (!(ppp->active_filter &&
 			      bpf_prog_run(ppp->active_filter, skb) == 0))
-				WRITE_ONCE(ppp->last_recv, jiffies);
+				ppp->last_recv = jiffies;
 			__skb_pull(skb, 2);
 		} else
 #endif /* CONFIG_PPP_FILTER */
-			WRITE_ONCE(ppp->last_recv, jiffies);
+			ppp->last_recv = jiffies;
 
 		if ((ppp->dev->flags & IFF_UP) == 0 ||
-		    READ_ONCE(ppp->npmode[npi]) != NPMODE_PASS) {
+		    ppp->npmode[npi] != NPMODE_PASS) {
 			kfree_skb(skb);
 		} else {
 			/* chop off protocol */
@@ -2869,7 +2754,7 @@ ppp_mp_reconstruct(struct ppp *ppp)
 			seq = seq_before(minseq, PPP_MP_CB(p)->sequence)?
 				minseq + 1: PPP_MP_CB(p)->sequence;
 
-			if (READ_ONCE(ppp->debug) & 1)
+			if (ppp->debug & 1)
 				netdev_printk(KERN_DEBUG, ppp->dev,
 					      "lost frag %u..%u\n",
 					      oldseq, seq-1);
@@ -2918,7 +2803,7 @@ ppp_mp_reconstruct(struct ppp *ppp)
 			struct sk_buff *tmp2;
 
 			skb_queue_reverse_walk_from_safe(list, p, tmp2) {
-				if (READ_ONCE(ppp->debug) & 1)
+				if (ppp->debug & 1)
 					netdev_printk(KERN_DEBUG, ppp->dev,
 						      "discarding frag %u\n",
 						      PPP_MP_CB(p)->sequence);
@@ -2940,7 +2825,7 @@ ppp_mp_reconstruct(struct ppp *ppp)
 			skb_queue_walk_safe(list, p, tmp) {
 				if (p == head)
 					break;
-				if (READ_ONCE(ppp->debug) & 1)
+				if (ppp->debug & 1)
 					netdev_printk(KERN_DEBUG, ppp->dev,
 						      "discarding frag %u\n",
 						      PPP_MP_CB(p)->sequence);
@@ -2948,7 +2833,7 @@ ppp_mp_reconstruct(struct ppp *ppp)
 				kfree_skb(p);
 			}
 
-			if (READ_ONCE(ppp->debug) & 1)
+			if (ppp->debug & 1)
 				netdev_printk(KERN_DEBUG, ppp->dev,
 					      "  missed pkts %u..%u\n",
 					      ppp->nextseq,
@@ -3259,8 +3144,7 @@ ppp_ccp_peek(struct ppp *ppp, struct sk_buff *skb, int inbound)
 			if (!ppp->rc_state)
 				break;
 			if (ppp->rcomp->decomp_init(ppp->rc_state, dp, len,
-						ppp->file.index, 0, ppp->mru,
-						READ_ONCE(ppp->debug))) {
+					ppp->file.index, 0, ppp->mru, ppp->debug)) {
 				ppp->rstate |= SC_DECOMP_RUN;
 				ppp->rstate &= ~(SC_DC_ERROR | SC_DC_FERROR);
 			}
@@ -3269,8 +3153,7 @@ ppp_ccp_peek(struct ppp *ppp, struct sk_buff *skb, int inbound)
 			if (!ppp->xc_state)
 				break;
 			if (ppp->xcomp->comp_init(ppp->xc_state, dp, len,
-						  ppp->file.index, 0,
-						  READ_ONCE(ppp->debug)))
+					ppp->file.index, 0, ppp->debug))
 				ppp->xstate |= SC_COMP_RUN;
 		}
 		break;
@@ -3612,10 +3495,6 @@ ppp_connect_channel(struct channel *pch, int unit)
 		ret = -ENOTCONN;
 		goto outl;
 	}
-	if (pch->chan->direct_xmit)
-		ppp->dev->priv_flags |= IFF_NO_QUEUE;
-	else
-		ppp->dev->priv_flags &= ~IFF_NO_QUEUE;
 	spin_unlock_bh(&pch->downl);
 	if (pch->file.hdrlen > ppp->file.hdrlen)
 		ppp->file.hdrlen = pch->file.hdrlen;

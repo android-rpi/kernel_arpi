@@ -163,15 +163,10 @@ struct cpuset {
 	int partition_root_state;
 
 	/*
-	 * Set to true when a remote partition is undergoing update.
-	 */
-	bool remote_partition_updating;
-
-	/*
 	 * number of SCHED_DEADLINE tasks attached to this cpuset, so that we
 	 * know when to rebuild associated root domain bandwidth information.
 	 */
-	atomic_t nr_deadline_tasks;
+	int nr_deadline_tasks;
 	int nr_migrate_dl_tasks;
 	u64 sum_migrate_dl_bw;
 
@@ -186,6 +181,8 @@ struct cpuset {
 
 	/* Used to merge intersecting subsets for generate_sched_domains */
 	struct uf_node node;
+
+	ANDROID_BACKPORT_RESERVE(1);
 };
 
 static inline struct cpuset *css_cs(struct cgroup_subsys_state *css)

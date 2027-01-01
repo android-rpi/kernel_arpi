@@ -106,6 +106,8 @@ int virtqueue_reset(struct virtqueue *vq,
 		    void (*recycle)(struct virtqueue *vq, void *buf),
 		    void (*recycle_done)(struct virtqueue *vq));
 
+void virtqueue_disable_dma_api_for_buffers(struct virtqueue *vq);
+
 struct virtio_admin_cmd {
 	__le16 opcode;
 	__le16 group_type;
@@ -180,7 +182,6 @@ int virtio_device_freeze(struct virtio_device *dev);
 int virtio_device_restore(struct virtio_device *dev);
 #endif
 void virtio_reset_device(struct virtio_device *dev);
-void virtio_device_shutdown(struct virtio_device *dev);
 
 size_t virtio_max_dma_size(const struct virtio_device *vdev);
 
@@ -205,8 +206,6 @@ size_t virtio_max_dma_size(const struct virtio_device *vdev);
  *    changes; may be called in interrupt context.
  * @freeze: optional function to call during suspend/hibernation.
  * @restore: optional function to call on resume.
- * @shutdown: synchronize with the device on shutdown. If provided, replaces
- *    the virtio core implementation.
  */
 struct virtio_driver {
 	struct device_driver driver;
@@ -222,7 +221,6 @@ struct virtio_driver {
 	void (*config_changed)(struct virtio_device *dev);
 	int (*freeze)(struct virtio_device *dev);
 	int (*restore)(struct virtio_device *dev);
-	void (*shutdown)(struct virtio_device *dev);
 };
 
 #define drv_to_virtio(__drv)	container_of_const(__drv, struct virtio_driver, driver)

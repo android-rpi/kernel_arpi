@@ -42,6 +42,8 @@
 
 #include "futex.h"
 #include "../locking/rtmutex_common.h"
+#include <trace/hooks/futex.h>
+#include <trace/hooks/timer.h>
 
 /*
  * The base of the bucket array and its size are always used together
@@ -137,9 +139,16 @@ struct hrtimer_sleeper *
 futex_setup_timer(ktime_t *time, struct hrtimer_sleeper *timeout,
 		  int flags, u64 range_ns)
 {
+	ktime_t expires;
+	u64 delta_ns;
+
 	if (!time)
 		return NULL;
 
+	expires = *time;
+	delta_ns = range_ns;
+	trace_android_vh_adjust_timer_slack(current, &expires, &delta_ns,
+					    ANDROID_TIMER_SLACK_FUTEX);
 	hrtimer_init_sleeper_on_stack(timeout, (flags & FLAGS_CLOCKRT) ?
 				      CLOCK_REALTIME : CLOCK_MONOTONIC,
 				      HRTIMER_MODE_ABS);
@@ -147,33 +156,45 @@ futex_setup_timer(ktime_t *time, struct hrtimer_sleeper *timeout,
 	 * If range_ns is 0, calling hrtimer_set_expires_range_ns() is
 	 * effectively the same as calling hrtimer_set_expires().
 	 */
-	hrtimer_set_expires_range_ns(&timeout->timer, *time, range_ns);
+	hrtimer_set_expires_range_ns(&timeout->timer, expires, delta_ns);
 
 	return timeout;
 }
 
 /*
- * Generate a machine wide unique identifier for this object (inode or mm).
+ * Generate a machine wide unique identifier for this inode.
  *
  * This relies on u64 not wrapping in the life-time of the machine; which with
  * 1ns resolution means almost 585 years.
+ *
+ * This further relies on the fact that a well formed program will not unmap
+ * the file while it has a (shared) futex waiting on it. This mapping will have
+ * a file reference which pins the mount and inode.
+ *
+ * If for some reason an inode gets evicted and read back in again, it will get
+ * a new sequence number and will _NOT_ match, even though it is the exact same
+ * file.
+ *
+ * It is important that futex_match() will never have a false-positive, esp.
+ * for PI futexes that can mess up the state. The above argues that false-negatives
+ * are only possible for malformed programs.
  */
-static u64 get_object_id(atomic64_t *object_seq)
+static u64 get_inode_sequence_number(struct inode *inode)
 {
-	static atomic64_t last_assigned_seq;
+	static atomic64_t i_seq;
 	u64 old;
 
-	/* Does the object already have a sequence number? */
-	old = atomic64_read(object_seq);
+	/* Does the inode already have a sequence number? */
+	old = atomic64_read(&inode->i_sequence);
 	if (likely(old))
 		return old;
 
 	for (;;) {
-		u64 new = atomic64_add_return(1, &last_assigned_seq);
+		u64 new = atomic64_add_return(1, &i_seq);
 		if (WARN_ON_ONCE(!new))
 			continue;
 
-		old = atomic64_cmpxchg_relaxed(object_seq, 0, new);
+		old = atomic64_cmpxchg_relaxed(&inode->i_sequence, 0, new);
 		if (old)
 			return old;
 		return new;
@@ -196,7 +217,7 @@ static u64 get_object_id(atomic64_t *object_seq)
  *
  *   ( inode->i_sequence, page->index, offset_within_page )
  *
- * [ also see get_object_id() ]
+ * [ also see get_inode_sequence_number() ]
  *
  * For private mappings (or when !@fshared), the key is:
  *
@@ -350,8 +371,8 @@ again:
 			goto out;
 		}
 
-		key->both.offset |= FUT_OFF_MMSHARED;
-		key->private.mm_seq = get_object_id(&mm->futex_unique_id);
+		key->both.offset |= FUT_OFF_MMSHARED; /* ref taken on mm */
+		key->private.mm = mm;
 		key->private.address = address;
 
 	} else {
@@ -386,20 +407,7 @@ again:
 		}
 
 		key->both.offset |= FUT_OFF_INODE; /* inode-based key */
-		/*
-		 * This relies on the fact that a well formed program will not unmap
-		 * the file while it has a (shared) futex waiting on it. This mapping will have
-		 * a file reference which pins the mount and inode.
-		 *
-		 * If for some reason an inode gets evicted and read back in again, it will get
-		 * a new sequence number and will _NOT_ match, even though it is the exact same
-		 * file.
-		 *
-		 * It is important that futex_match() will never have a false-positive, esp.
-		 * for PI futexes that can mess up the state. The above argues that false-negatives
-		 * are only possible for malformed programs.
-		 */
-		key->shared.i_seq = get_object_id(&inode->i_sequence);
+		key->shared.i_seq = get_inode_sequence_number(inode);
 		key->shared.pgoff = folio->index + folio_page_idx(folio, page);
 		rcu_read_unlock();
 	}
@@ -559,6 +567,7 @@ void __futex_queue(struct futex_q *q, struct futex_hash_bucket *hb,
 		   struct task_struct *task)
 {
 	int prio;
+	bool already_on_hb = false;
 
 	/*
 	 * The priority used to register this element is
@@ -571,7 +580,9 @@ void __futex_queue(struct futex_q *q, struct futex_hash_bucket *hb,
 	prio = min(current->normal_prio, MAX_RT_PRIO);
 
 	plist_node_init(&q->list, prio);
-	plist_add(&q->list, &hb->chain);
+	trace_android_vh_alter_futex_plist_add(&q->list, &hb->chain, &already_on_hb);
+	if (!already_on_hb)
+		plist_add(&q->list, &hb->chain);
 	q->task = task;
 }
 

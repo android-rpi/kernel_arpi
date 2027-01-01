@@ -1053,14 +1053,10 @@ void hci_link_keys_clear(struct hci_dev *hdev)
 {
 	struct link_key *key, *tmp;
 
-	mutex_lock(&hdev->link_keys_lock);
-
 	list_for_each_entry_safe(key, tmp, &hdev->link_keys, list) {
 		list_del_rcu(&key->list);
 		kfree_rcu(key, rcu);
 	}
-
-	mutex_unlock(&hdev->link_keys_lock);
 }
 
 void hci_smp_ltks_clear(struct hci_dev *hdev)
@@ -1279,15 +1275,12 @@ done:
 	return irk_to_return;
 }
 
-/* This function requires the caller holds hdev->link_keys_lock */
-struct link_key *__hci_add_link_key(struct hci_dev *hdev, struct hci_conn *conn,
-				    bdaddr_t *bdaddr, u8 *val, u8 type,
-				    u8 pin_len, bool *persistent)
+struct link_key *hci_add_link_key(struct hci_dev *hdev, struct hci_conn *conn,
+				  bdaddr_t *bdaddr, u8 *val, u8 type,
+				  u8 pin_len, bool *persistent)
 {
 	struct link_key *key, *old_key;
 	u8 old_key_type;
-
-	lockdep_assert_held(&hdev->link_keys_lock);
 
 	old_key = hci_find_link_key(hdev, bdaddr);
 	if (old_key) {
@@ -1327,26 +1320,6 @@ struct link_key *__hci_add_link_key(struct hci_dev *hdev, struct hci_conn *conn,
 	if (persistent)
 		*persistent = hci_persistent_key(hdev, conn, type,
 						 old_key_type);
-
-	return key;
-}
-
-/* The writers of hdev->link_keys are serialized with hdev->link_keys_lock
- * so the list can be modified without hdev->lock (e.g. from SMP, where it
- * can't be taken after the l2cap channel lock). The returned key is only
- * safe to use while hdev->lock is held, callers without it must use
- * __hci_add_link_key() and keep hdev->link_keys_lock while using the key.
- */
-struct link_key *hci_add_link_key(struct hci_dev *hdev, struct hci_conn *conn,
-				  bdaddr_t *bdaddr, u8 *val, u8 type,
-				  u8 pin_len, bool *persistent)
-{
-	struct link_key *key;
-
-	mutex_lock(&hdev->link_keys_lock);
-	key = __hci_add_link_key(hdev, conn, bdaddr, val, type, pin_len,
-				 persistent);
-	mutex_unlock(&hdev->link_keys_lock);
 
 	return key;
 }
@@ -1412,42 +1385,16 @@ int hci_remove_link_key(struct hci_dev *hdev, bdaddr_t *bdaddr)
 {
 	struct link_key *key;
 
-	mutex_lock(&hdev->link_keys_lock);
-
 	key = hci_find_link_key(hdev, bdaddr);
-	if (!key) {
-		mutex_unlock(&hdev->link_keys_lock);
+	if (!key)
 		return -ENOENT;
-	}
 
 	BT_DBG("%s removing %pMR", hdev->name, bdaddr);
 
 	list_del_rcu(&key->list);
 	kfree_rcu(key, rcu);
 
-	mutex_unlock(&hdev->link_keys_lock);
-
 	return 0;
-}
-
-/* Remove a key previously returned by hci_add_link_key(), unlike
- * hci_remove_link_key() this also works for keys that are blocked.
- */
-void hci_del_link_key(struct hci_dev *hdev, struct link_key *key)
-{
-	struct link_key *k;
-
-	mutex_lock(&hdev->link_keys_lock);
-
-	list_for_each_entry(k, &hdev->link_keys, list) {
-		if (k == key) {
-			list_del_rcu(&key->list);
-			kfree_rcu(key, rcu);
-			break;
-		}
-	}
-
-	mutex_unlock(&hdev->link_keys_lock);
 }
 
 int hci_remove_ltk(struct hci_dev *hdev, bdaddr_t *bdaddr, u8 bdaddr_type)
@@ -1536,8 +1483,8 @@ static void hci_cmd_timeout(struct work_struct *work)
 		bt_dev_err(hdev, "command tx timeout");
 	}
 
-	if (hdev->cmd_timeout)
-		hdev->cmd_timeout(hdev);
+	if (hdev->reset)
+		hdev->reset(hdev);
 
 	atomic_set(&hdev->cmd_cnt, 1);
 	queue_work(hdev->workqueue, &hdev->cmd_work);
@@ -1588,10 +1535,8 @@ int hci_remove_remote_oob_data(struct hci_dev *hdev, bdaddr_t *bdaddr,
 
 	BT_DBG("%s removing %pMR (%u)", hdev->name, bdaddr, bdaddr_type);
 
-	mutex_lock(&hdev->remote_oob_lock);
 	list_del(&data->list);
 	kfree(data);
-	mutex_unlock(&hdev->remote_oob_lock);
 
 	return 0;
 }
@@ -1600,12 +1545,10 @@ void hci_remote_oob_data_clear(struct hci_dev *hdev)
 {
 	struct oob_data *data, *n;
 
-	mutex_lock(&hdev->remote_oob_lock);
 	list_for_each_entry_safe(data, n, &hdev->remote_oob_data, list) {
 		list_del(&data->list);
 		kfree(data);
 	}
-	mutex_unlock(&hdev->remote_oob_lock);
 }
 
 int hci_add_remote_oob_data(struct hci_dev *hdev, bdaddr_t *bdaddr,
@@ -1614,14 +1557,11 @@ int hci_add_remote_oob_data(struct hci_dev *hdev, bdaddr_t *bdaddr,
 {
 	struct oob_data *data;
 
-	mutex_lock(&hdev->remote_oob_lock);
 	data = hci_find_remote_oob_data(hdev, bdaddr, bdaddr_type);
 	if (!data) {
 		data = kmalloc(sizeof(*data), GFP_KERNEL);
-		if (!data) {
-			mutex_unlock(&hdev->remote_oob_lock);
+		if (!data)
 			return -ENOMEM;
-		}
 
 		bacpy(&data->bdaddr, bdaddr);
 		data->bdaddr_type = bdaddr_type;
@@ -1653,8 +1593,6 @@ int hci_add_remote_oob_data(struct hci_dev *hdev, bdaddr_t *bdaddr,
 	}
 
 	BT_DBG("%s for %pMR", hdev->name, bdaddr);
-
-	mutex_unlock(&hdev->remote_oob_lock);
 
 	return 0;
 }
@@ -2625,10 +2563,8 @@ struct hci_dev *hci_alloc_dev_priv(int sizeof_priv)
 	hdev->def_page_scan_window = 0x0012;
 
 	mutex_init(&hdev->lock);
-	mutex_init(&hdev->link_keys_lock);
 	mutex_init(&hdev->req_lock);
 	mutex_init(&hdev->mgmt_pending_lock);
-	mutex_init(&hdev->remote_oob_lock);
 
 	ida_init(&hdev->unset_handle_ida);
 
@@ -3055,20 +2991,20 @@ int hci_recv_frame(struct hci_dev *hdev, struct sk_buff *skb)
 	case HCI_ACLDATA_PKT:
 		/* Detect if ISO packet has been sent as ACL */
 		if (hci_conn_num(hdev, CIS_LINK) ||
-		    hci_conn_num(hdev, BIS_LINK) ||
-			hci_conn_num(hdev, PA_LINK)) {
+		    hci_conn_num(hdev, BIS_LINK)) {
 			__u16 handle = __le16_to_cpu(hci_acl_hdr(skb)->handle);
 			__u8 type;
 
 			type = hci_conn_lookup_type(hdev, hci_handle(handle));
-			if (type == CIS_LINK || type == BIS_LINK ||
-			    type == PA_LINK)
+			if (type == CIS_LINK || type == BIS_LINK)
 				hci_skb_pkt_type(skb) = HCI_ISODATA_PKT;
 		}
 		break;
 	case HCI_SCODATA_PKT:
 		break;
 	case HCI_ISODATA_PKT:
+		break;
+	case HCI_DRV_PKT:
 		break;
 	default:
 		rcu_read_unlock();
@@ -3179,6 +3115,15 @@ static int hci_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 	if (!test_bit(HCI_RUNNING, &hdev->flags)) {
 		kfree_skb(skb);
 		return -EINVAL;
+	}
+
+	if (hci_skb_pkt_type(skb) == HCI_DRV_PKT) {
+		/* Intercept HCI Drv packet here and don't go with hdev->send
+		 * callback.
+		 */
+		err = hci_drv_process_cmd(hdev, skb);
+		kfree_skb(skb);
+		return err;
 	}
 
 	err = hdev->send(hdev, skb);
@@ -3535,7 +3480,6 @@ static inline void hci_quote_sent(struct hci_conn *conn, int num, int *quote)
 		break;
 	case CIS_LINK:
 	case BIS_LINK:
-	case PA_LINK:
 		cnt = hdev->iso_mtu ? hdev->iso_cnt :
 			hdev->le_mtu ? hdev->le_cnt : hdev->acl_cnt;
 		break;
@@ -3549,7 +3493,7 @@ static inline void hci_quote_sent(struct hci_conn *conn, int num, int *quote)
 }
 
 static struct hci_conn *hci_low_sent(struct hci_dev *hdev, __u8 type,
-				     int *quote)
+				     __u8 type2, int *quote)
 {
 	struct hci_conn_hash *h = &hdev->conn_hash;
 	struct hci_conn *conn = NULL, *c;
@@ -3558,7 +3502,7 @@ static struct hci_conn *hci_low_sent(struct hci_dev *hdev, __u8 type,
 	rcu_read_lock();
 
 	list_for_each_entry_rcu(c, &h->list, list) {
-		if (c->type != type ||
+		if ((c->type != type && c->type != type2) ||
 		    skb_queue_empty(&c->data_q))
 			continue;
 
@@ -3764,7 +3708,7 @@ static void __hci_sched_sco(struct hci_dev *hdev, __u8 type)
 	else
 		cnt = &hdev->sco_cnt;
 
-	while (*cnt && (conn = hci_low_sent(hdev, type, &quote))) {
+	while (*cnt && (conn = hci_low_sent(hdev, type, type, &quote))) {
 		while (quote-- && (skb = skb_dequeue(&conn->data_q))) {
 			BT_DBG("skb %p len %d", skb, skb->len);
 			hci_send_frame(hdev, skb);
@@ -3898,8 +3842,8 @@ static void hci_sched_le(struct hci_dev *hdev)
 	hci_dev_unlock(hdev);
 }
 
-/* Schedule iso */
-static void hci_sched_iso(struct hci_dev *hdev, __u8 type)
+/* Schedule CIS */
+static void hci_sched_iso(struct hci_dev *hdev)
 {
 	struct hci_conn *conn;
 	struct sk_buff *skb;
@@ -3907,7 +3851,8 @@ static void hci_sched_iso(struct hci_dev *hdev, __u8 type)
 
 	BT_DBG("%s", hdev->name);
 
-	if (!hci_conn_num(hdev, type))
+	if (!hci_conn_num(hdev, CIS_LINK) &&
+	    !hci_conn_num(hdev, BIS_LINK))
 		return;
 
 	cnt = hdev->iso_pkts ? &hdev->iso_cnt :
@@ -3915,7 +3860,8 @@ static void hci_sched_iso(struct hci_dev *hdev, __u8 type)
 
 	hci_dev_lock(hdev);
 
-	while (*cnt && (conn = hci_low_sent(hdev, type, &quote))) {
+	while (*cnt && (conn = hci_low_sent(hdev, CIS_LINK, BIS_LINK,
+					    &quote))) {
 		while (quote-- && (skb = skb_dequeue(&conn->data_q))) {
 			BT_DBG("skb %p len %d", skb, skb->len);
 			hci_send_frame(hdev, skb);
@@ -3942,9 +3888,7 @@ static void hci_tx_work(struct work_struct *work)
 		/* Schedule queues and send stuff to HCI driver */
 		hci_sched_sco(hdev, SCO_LINK);
 		hci_sched_sco(hdev, ESCO_LINK);
-		hci_sched_iso(hdev, CIS_LINK);
-		hci_sched_iso(hdev, BIS_LINK);
-		hci_sched_iso(hdev, PA_LINK);
+		hci_sched_iso(hdev);
 		hci_sched_acl(hdev);
 		hci_sched_le(hdev);
 	}

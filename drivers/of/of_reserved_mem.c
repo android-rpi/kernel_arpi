@@ -25,6 +25,7 @@
 #include <linux/kmemleak.h>
 #include <linux/cma.h>
 #include <linux/dma-map-ops.h>
+ANDROID_KABI_DECLONLY(dma_map_ops);
 
 #include "of_private.h"
 
@@ -620,6 +621,11 @@ static void __init fdt_init_reserved_mem_node(struct reserved_mem *rmem)
 			nomap ? "nomap" : "map",
 			reusable ? "reusable" : "non-reusable",
 			rmem->name ? rmem->name : "unknown");
+
+		memblock_memsize_record(rmem->name, rmem->base,
+					rmem->size, nomap, reusable);
+		if (reusable && !of_flat_dt_is_compatible(node, "shared-dma-pool"))
+			memblock_memsize_mod_reusable_size(rmem->size);
 	}
 }
 

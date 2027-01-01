@@ -11,6 +11,10 @@
 #include <linux/memcontrol.h>
 #include <linux/kfence.h>
 #include <linux/kasan.h>
+#include <linux/stackdepot.h>
+
+#undef CREATE_TRACE_POINTS
+#include <trace/hooks/mm.h>
 
 /*
  * Internal slab definitions
@@ -258,7 +262,6 @@ struct kmem_cache_order_objects {
 struct kmem_cache {
 #ifndef CONFIG_SLUB_TINY
 	struct kmem_cache_cpu __percpu *cpu_slab;
-	struct lock_class_key lock_key;
 #endif
 	/* Used for retrieving partial slabs, etc. */
 	slab_flags_t flags;
@@ -313,6 +316,7 @@ struct kmem_cache {
 #endif
 
 	struct kmem_cache_node *node[MAX_NUMNODES];
+	ANDROID_OEM_DATA(1);
 };
 
 #if defined(CONFIG_SYSFS) && !defined(CONFIG_SLUB_TINY)
@@ -417,17 +421,18 @@ static inline struct kmem_cache *
 kmalloc_slab(size_t size, kmem_buckets *b, gfp_t flags, unsigned long caller)
 {
 	unsigned int index;
-	enum kmalloc_cache_type type = kmalloc_type(flags, caller);
-
-	if (flags & __GFP_NO_OBJ_EXT)
-		type = KMALLOC_NO_OBJ_EXT;
+	struct kmem_cache *s = NULL;
 
 	if (!b)
-		b = &kmalloc_caches[type];
+		b = &kmalloc_caches[kmalloc_type(flags, caller)];
 	if (size <= 192)
 		index = kmalloc_size_index[size_index_elem(size)];
 	else
 		index = fls(size - 1);
+
+	trace_android_vh_kmalloc_slab(index, flags, &s);
+	if (s)
+		return s;
 
 	return (*b)[index];
 }
@@ -457,8 +462,7 @@ static inline bool is_kmalloc_normal(struct kmem_cache *s)
 {
 	if (!is_kmalloc_cache(s))
 		return false;
-
-	return !(s->flags & (SLAB_CACHE_DMA|SLAB_ACCOUNT|SLAB_RECLAIM_ACCOUNT|SLAB_NO_OBJ_EXT));
+	return !(s->flags & (SLAB_CACHE_DMA|SLAB_ACCOUNT|SLAB_RECLAIM_ACCOUNT));
 }
 
 /* Legal flag mask for kmem_cache_create(), for various configurations */
@@ -519,6 +523,22 @@ struct slabinfo {
 
 void get_slabinfo(struct kmem_cache *s, struct slabinfo *sinfo);
 
+/*
+ * Tracking user of a slab.
+ */
+#define TRACK_ADDRS_COUNT 16
+struct track {
+	unsigned long addr;	/* Called from address */
+#ifdef CONFIG_STACKDEPOT
+	depot_stack_handle_t handle;
+#endif
+	int cpu;		/* Was running on cpu */
+	int pid;		/* Pid context */
+	unsigned long when;	/* When did the operation occur */
+};
+
+enum track_item { TRACK_ALLOC, TRACK_FREE };
+
 #ifdef CONFIG_SLUB_DEBUG
 #ifdef CONFIG_SLUB_DEBUG_ON
 DECLARE_STATIC_KEY_TRUE(slub_debug_enabled);
@@ -527,6 +547,12 @@ DECLARE_STATIC_KEY_FALSE(slub_debug_enabled);
 #endif
 extern void print_tracking(struct kmem_cache *s, void *object);
 long validate_slab_cache(struct kmem_cache *s);
+extern struct track *get_track(struct kmem_cache *s, void *object,
+				enum track_item alloc);
+extern unsigned long get_each_kmemcache_object(struct kmem_cache *s,
+		int (*fn)(struct kmem_cache *, void *, void *),
+		void *private);
+
 static inline bool __slub_debug_enabled(void)
 {
 	return static_branch_unlikely(&slub_debug_enabled);
@@ -560,25 +586,6 @@ bool slab_in_kunit_test(void);
 #else
 static inline bool slab_in_kunit_test(void) { return false; }
 #endif
-
-/*
- * Return true if KMALLOC_NORMAL caches may need obj_exts arrays.
- *
- * Memory allocation profiling requires obj_exts for all caches.
- * Memcg usually doesn't need them for normal kmalloc caches, but kmalloc types
- * with a priority higher than KMALLOC_CGROUP can be aliased with KMALLOC_NORMAL.
- */
-static __always_inline bool need_kmalloc_no_objext(void)
-{
-	if (!mem_alloc_profiling_permanently_disabled())
-		return true;
-
-	if (!mem_cgroup_kmem_disabled() &&
-			(KMALLOC_NORMAL == KMALLOC_RECLAIM))
-		return true;
-
-	return false;
-}
 
 #ifdef CONFIG_SLAB_OBJ_EXT
 

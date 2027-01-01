@@ -17,6 +17,7 @@
 #include <linux/sched_clock.h>
 #include <linux/seqlock.h>
 #include <linux/bitops.h>
+#include <trace/hooks/epoch.h>
 
 #include "timekeeping.h"
 
@@ -74,11 +75,13 @@ notrace struct clock_read_data *sched_clock_read_begin(unsigned int *seq)
 	*seq = raw_read_seqcount_latch(&cd.seq);
 	return cd.read_data + (*seq & 1);
 }
+EXPORT_SYMBOL_GPL(sched_clock_read_begin);
 
 notrace int sched_clock_read_retry(unsigned int seq)
 {
 	return raw_read_seqcount_latch_retry(&cd.seq, seq);
 }
+EXPORT_SYMBOL_GPL(sched_clock_read_retry);
 
 unsigned long long noinstr sched_clock_noinstr(void)
 {
@@ -279,13 +282,9 @@ int sched_clock_suspend(void)
 	update_sched_clock();
 	hrtimer_cancel(&sched_clock_timer);
 	rd->read_sched_clock = suspended_sched_clock_read;
+	trace_android_vh_show_suspend_epoch_val(rd->epoch_ns, rd->epoch_cyc);
 
 	return 0;
-}
-
-static int sched_clock_syscore_suspend(void *data)
-{
-	return sched_clock_suspend();
 }
 
 void sched_clock_resume(void)
@@ -295,25 +294,17 @@ void sched_clock_resume(void)
 	rd->epoch_cyc = cd.actual_read_sched_clock();
 	hrtimer_start(&sched_clock_timer, cd.wrap_kt, HRTIMER_MODE_REL_HARD);
 	rd->read_sched_clock = cd.actual_read_sched_clock;
+	trace_android_vh_show_resume_epoch_val(rd->epoch_cyc);
 }
 
-static void sched_clock_syscore_resume(void *data)
-{
-	sched_clock_resume();
-}
-
-static const struct syscore_ops sched_clock_syscore_ops = {
-	.suspend	= sched_clock_syscore_suspend,
-	.resume		= sched_clock_syscore_resume,
-};
-
-static struct syscore sched_clock_syscore = {
-	.ops = &sched_clock_syscore_ops,
+static struct syscore_ops sched_clock_ops = {
+	.suspend	= sched_clock_suspend,
+	.resume		= sched_clock_resume,
 };
 
 static int __init sched_clock_syscore_init(void)
 {
-	register_syscore(&sched_clock_syscore);
+	register_syscore_ops(&sched_clock_ops);
 
 	return 0;
 }

@@ -5,6 +5,8 @@
 #include <linux/fcntl.h>
 #include <linux/file.h>
 
+#define MEMFD_ANON_NAME "[memfd]"
+
 static inline int memfd_check_seals_mode(unsigned int seals, umode_t old_mode,
 		umode_t new_mode)
 {

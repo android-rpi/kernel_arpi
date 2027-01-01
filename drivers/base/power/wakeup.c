@@ -15,6 +15,10 @@
 #include <linux/seq_file.h>
 #include <linux/debugfs.h>
 #include <linux/pm_wakeirq.h>
+#include <linux/irq.h>
+#include <linux/irqdesc.h>
+#include <linux/wakeup_reason.h>
+#include <linux/string.h>
 #include <trace/events/power.h>
 
 #include "power.h"
@@ -31,6 +35,8 @@ bool events_check_enabled __read_mostly;
 /* First wakeup IRQ seen by the kernel in the last cycle. */
 static unsigned int wakeup_irq[2] __read_mostly;
 static DEFINE_RAW_SPINLOCK(wakeup_irq_lock);
+static unsigned int pm_wakeup_irq_number[2];
+static char pm_wakeup_irq_name[2][MAX_WAKEUP_REASON_IRQ_NAME_LEN];
 
 /* If greater than 0 and the system is suspending, terminate the suspend. */
 static atomic_t pm_abort_suspend __read_mostly;
@@ -840,6 +846,37 @@ void pm_wakeup_dev_event(struct device *dev, unsigned int msec, bool hard)
 }
 EXPORT_SYMBOL_GPL(pm_wakeup_dev_event);
 
+void pm_get_active_wakeup_sources(char *pending_wakeup_source, size_t max)
+{
+	struct wakeup_source *ws, *last_active_ws = NULL;
+	int srcuidx, len = 0;
+	bool active = false;
+
+	srcuidx = srcu_read_lock(&wakeup_srcu);
+	list_for_each_entry_rcu_locked(ws, &wakeup_sources, entry) {
+		if (ws->active && len < max) {
+			if (!active)
+				len += scnprintf(pending_wakeup_source, max,
+						"Pending Wakeup Sources: ");
+			len += scnprintf(pending_wakeup_source + len, max - len,
+				"%s ", ws->name);
+			active = true;
+		} else if (!active &&
+			   (!last_active_ws ||
+			    ktime_to_ns(ws->last_time) >
+			    ktime_to_ns(last_active_ws->last_time))) {
+			last_active_ws = ws;
+		}
+	}
+	if (!active && last_active_ws) {
+		scnprintf(pending_wakeup_source, max,
+				"Last active Wakeup Source: %s",
+				last_active_ws->name);
+	}
+	srcu_read_unlock(&wakeup_srcu, srcuidx);
+}
+EXPORT_SYMBOL_GPL(pm_get_active_wakeup_sources);
+
 void pm_print_active_wakeup_sources(void)
 {
 	struct wakeup_source *ws;
@@ -878,6 +915,7 @@ bool pm_wakeup_pending(void)
 {
 	unsigned long flags;
 	bool ret = false;
+	char suspend_abort[MAX_SUSPEND_ABORT_LEN];
 
 	raw_spin_lock_irqsave(&events_lock, flags);
 	if (events_check_enabled) {
@@ -892,6 +930,10 @@ bool pm_wakeup_pending(void)
 	if (ret) {
 		pm_pr_dbg("Wakeup pending, aborting suspend\n");
 		pm_print_active_wakeup_sources();
+		pm_get_active_wakeup_sources(suspend_abort,
+					     MAX_SUSPEND_ABORT_LEN);
+		log_suspend_abort_reason(suspend_abort);
+		pr_info("PM: %s\n", suspend_abort);
 	}
 
 	return ret || atomic_read(&pm_abort_suspend) > 0;
@@ -914,12 +956,19 @@ void pm_wakeup_clear(unsigned int irq_number)
 {
 	raw_spin_lock_irq(&wakeup_irq_lock);
 
-	if (irq_number && wakeup_irq[0] == irq_number)
+	if (irq_number && wakeup_irq[0] == irq_number) {
 		wakeup_irq[0] = wakeup_irq[1];
-	else
+		pm_wakeup_irq_number[0] = pm_wakeup_irq_number[1];
+		strscpy(pm_wakeup_irq_name[0], pm_wakeup_irq_name[1], sizeof(pm_wakeup_irq_name[0]));
+	} else {
 		wakeup_irq[0] = 0;
+		pm_wakeup_irq_number[0] = 0;
+		pm_wakeup_irq_name[0][0] = '\0';
+	}
 
 	wakeup_irq[1] = 0;
+	pm_wakeup_irq_number[1] = 0;
+	pm_wakeup_irq_name[1][0] = '\0';
 
 	raw_spin_unlock_irq(&wakeup_irq_lock);
 
@@ -927,31 +976,78 @@ void pm_wakeup_clear(unsigned int irq_number)
 		atomic_set(&pm_abort_suspend, 0);
 }
 
+void pm_print_wakeup_irq(void)
+{
+	unsigned long flags;
+	unsigned int irq[2];
+	char name[2][MAX_WAKEUP_REASON_IRQ_NAME_LEN];
+	int i;
+
+	if (!READ_ONCE(pm_wakeup_irq_number[0]) && !READ_ONCE(pm_wakeup_irq_number[1]))
+		return;
+
+	raw_spin_lock_irqsave(&wakeup_irq_lock, flags);
+	for (i = 0; i < 2; i++) {
+		irq[i] = pm_wakeup_irq_number[i];
+		if (irq[i]) {
+			strscpy(name[i], pm_wakeup_irq_name[i], sizeof(name[i]));
+			pm_wakeup_irq_number[i] = 0;
+			pm_wakeup_irq_name[i][0] = '\0';
+		}
+	}
+	raw_spin_unlock_irqrestore(&wakeup_irq_lock, flags);
+
+	for (i = 0; i < 2; i++) {
+		if (irq[i]) {
+			pm_pr_dbg("Triggering wakeup from IRQ %u\n", irq[i]);
+			pr_warn("pm_system_irq_wakeup: %u triggered %s\n", irq[i], name[i]);
+		}
+	}
+}
+
 void pm_system_irq_wakeup(unsigned int irq_number)
 {
 	unsigned long flags;
+	struct irq_desc *desc;
+	const char *name = "(unnamed)";
+	int idx = -1;
 
 	raw_spin_lock_irqsave(&wakeup_irq_lock, flags);
 
-	if (wakeup_irq[0] == 0)
+	if (wakeup_irq[0] == 0) {
 		wakeup_irq[0] = irq_number;
-	else if (wakeup_irq[1] == 0)
+		idx = 0;
+	} else if (wakeup_irq[1] == 0) {
 		wakeup_irq[1] = irq_number;
-	else
+		idx = 1;
+	} else {
 		irq_number = 0;
+	}
 
-	pm_pr_dbg("Triggering wakeup from IRQ %d\n", irq_number);
+	if (irq_number) {
+		desc = irq_to_desc(irq_number);
+		if (desc == NULL)
+			name = "stray irq";
+		else if (desc->action && desc->action->name)
+			name = desc->action->name;
+
+		pm_wakeup_irq_number[idx] = irq_number;
+		strscpy(pm_wakeup_irq_name[idx], name, sizeof(pm_wakeup_irq_name[idx]));
+	}
 
 	raw_spin_unlock_irqrestore(&wakeup_irq_lock, flags);
 
-	if (irq_number)
+	if (irq_number) {
+		log_irq_wakeup_reason(irq_number);
 		pm_system_wakeup();
+	}
 }
 
 unsigned int pm_wakeup_irq(void)
 {
 	return wakeup_irq[0];
 }
+EXPORT_SYMBOL_GPL(pm_wakeup_irq);
 
 /**
  * pm_get_wakeup_count - Read the number of registered wakeup events.
@@ -1161,10 +1257,11 @@ static const struct seq_operations wakeup_sources_stats_seq_ops = {
 	.show  = wakeup_sources_stats_seq_show,
 };
 
-static int wakeup_sources_stats_open(struct inode *inode, struct file *file)
+int wakeup_sources_stats_open(struct inode *inode, struct file *file)
 {
 	return seq_open_private(file, &wakeup_sources_stats_seq_ops, sizeof(int));
 }
+EXPORT_SYMBOL_GPL(wakeup_sources_stats_open);
 
 static const struct file_operations wakeup_sources_stats_fops = {
 	.owner = THIS_MODULE,
@@ -1174,11 +1271,78 @@ static const struct file_operations wakeup_sources_stats_fops = {
 	.release = seq_release_private,
 };
 
-static int __init wakeup_sources_debugfs_init(void)
+#ifdef CONFIG_BPF_SYSCALL
+#include <linux/btf.h>
+
+__bpf_kfunc_start_defs();
+
+/**
+ * bpf_wakeup_sources_read_lock - Acquire the SRCU lock for wakeup sources
+ *
+ * The underlying SRCU lock returns an integer index. However, the BPF verifier
+ * requires a pointer (PTR_TO_BTF_ID) to strictly track the state of acquired
+ * resources using KF_ACQUIRE and KF_RELEASE semantics. We use an opaque
+ * structure pointer (struct bpf_ws_lock *) to satisfy the verifier while
+ * safely encoding the integer index within the pointer address itself.
+ *
+ * Return: An opaque pointer encoding the SRCU lock index + 1 (to avoid NULL).
+ */
+__bpf_kfunc struct bpf_ws_lock *bpf_wakeup_sources_read_lock(void)
+{
+	return (struct bpf_ws_lock *)(long)(wakeup_sources_read_lock() + 1);
+}
+
+/**
+ * bpf_wakeup_sources_read_unlock - Release the SRCU lock for wakeup sources
+ * @lock: The opaque pointer returned by bpf_wakeup_sources_read_lock()
+ *
+ * The BPF verifier guarantees that @lock is a valid, unreleased pointer from
+ * the acquire function. We decode the pointer back into the integer SRCU index
+ * by subtracting 1 and release the lock.
+ */
+__bpf_kfunc void bpf_wakeup_sources_read_unlock(struct bpf_ws_lock *lock)
+{
+	wakeup_sources_read_unlock((int)(long)lock - 1);
+}
+
+/**
+ * bpf_wakeup_sources_get_head - Get the head of the wakeup sources list
+ *
+ * Return: The head of the wakeup sources list.
+ */
+__bpf_kfunc void *bpf_wakeup_sources_get_head(void)
+{
+	return &wakeup_sources;
+}
+
+__bpf_kfunc_end_defs();
+
+BTF_KFUNCS_START(wakeup_source_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_wakeup_sources_read_lock, KF_ACQUIRE)
+BTF_ID_FLAGS(func, bpf_wakeup_sources_read_unlock, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_wakeup_sources_get_head)
+BTF_KFUNCS_END(wakeup_source_kfunc_ids)
+
+static const struct btf_kfunc_id_set wakeup_source_kfunc_set = {
+	.set   = &wakeup_source_kfunc_ids,
+};
+
+static void __init wakeup_sources_bpf_init(void)
+{
+	if (register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &wakeup_source_kfunc_set))
+		pm_pr_dbg("Wakeup: failed to register BTF kfuncs\n");
+}
+#else
+static inline void wakeup_sources_bpf_init(void) {}
+#endif /* CONFIG_BPF_SYSCALL */
+
+static int __init wakeup_sources_init(void)
 {
 	debugfs_create_file("wakeup_sources", 0444, NULL, NULL,
 			    &wakeup_sources_stats_fops);
+	wakeup_sources_bpf_init();
+
 	return 0;
 }
 
-postcore_initcall(wakeup_sources_debugfs_init);
+postcore_initcall(wakeup_sources_init);

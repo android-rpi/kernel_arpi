@@ -683,7 +683,6 @@ static void build_pairing_cmd(struct l2cap_conn *conn,
 		else
 			bdaddr_type = BDADDR_LE_RANDOM;
 
-		mutex_lock(&hdev->remote_oob_lock);
 		oob_data = hci_find_remote_oob_data(hdev, &hcon->dst,
 						    bdaddr_type);
 		if (oob_data && oob_data->present) {
@@ -694,7 +693,6 @@ static void build_pairing_cmd(struct l2cap_conn *conn,
 			SMP_DBG("OOB Remote Confirmation: %16phN", smp->pcnf);
 			SMP_DBG("OOB Remote Random: %16phN", smp->rr);
 		}
-		mutex_unlock(&hdev->remote_oob_lock);
 
 	} else {
 		authreq &= ~SMP_AUTH_SC;
@@ -1112,13 +1110,8 @@ static void smp_notify_keys(struct l2cap_conn *conn)
 		else
 			type = HCI_LK_UNAUTH_COMBINATION_P256;
 
-		/* hdev->lock can't be taken here since it is ordered before
-		 * the l2cap channel lock held by the caller.
-		 */
-		mutex_lock(&hdev->link_keys_lock);
-
-		key = __hci_add_link_key(hdev, smp->conn->hcon, &hcon->dst,
-					 smp->link_key, type, 0, &persistent);
+		key = hci_add_link_key(hdev, smp->conn->hcon, &hcon->dst,
+				       smp->link_key, type, 0, &persistent);
 		if (key) {
 			mgmt_new_link_key(hdev, key, persistent);
 
@@ -1131,8 +1124,6 @@ static void smp_notify_keys(struct l2cap_conn *conn)
 				kfree_rcu(key, rcu);
 			}
 		}
-
-		mutex_unlock(&hdev->link_keys_lock);
 	}
 }
 
@@ -3275,19 +3266,34 @@ static const struct l2cap_ops smp_chan_ops = {
 	.get_sndtimeo		= l2cap_chan_no_get_sndtimeo,
 };
 
-static inline int smp_new_conn_cb(struct l2cap_chan *chan,
-				  struct l2cap_chan *new_chan)
+static inline struct l2cap_chan *smp_new_conn_cb(struct l2cap_chan *pchan)
 {
-	new_chan->ops = &smp_chan_ops;
+	struct l2cap_chan *chan;
+
+	BT_DBG("pchan %p", pchan);
+
+	chan = l2cap_chan_create();
+	if (!chan)
+		return NULL;
+
+	chan->chan_type	= pchan->chan_type;
+	chan->ops	= &smp_chan_ops;
+	chan->scid	= pchan->scid;
+	chan->dcid	= chan->scid;
+	chan->imtu	= pchan->imtu;
+	chan->omtu	= pchan->omtu;
+	chan->mode	= pchan->mode;
 
 	/* Other L2CAP channels may request SMP routines in order to
 	 * change the security level. This means that the SMP channel
 	 * lock must be considered in its own category to avoid lockdep
 	 * warnings.
 	 */
-	atomic_set(&new_chan->nesting, L2CAP_NESTING_SMP);
+	atomic_set(&chan->nesting, L2CAP_NESTING_SMP);
 
-	return 0;
+	BT_DBG("created chan %p", chan);
+
+	return chan;
 }
 
 static const struct l2cap_ops smp_root_chan_ops = {
@@ -3358,7 +3364,7 @@ create_chan:
 
 	l2cap_add_scid(chan, cid);
 
-	l2cap_chan_set_defaults(chan, NULL);
+	l2cap_chan_set_defaults(chan);
 
 	if (cid == L2CAP_CID_SMP) {
 		u8 bdaddr_type;

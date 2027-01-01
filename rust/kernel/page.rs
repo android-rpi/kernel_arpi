@@ -20,6 +20,34 @@ pub const PAGE_SIZE: usize = bindings::PAGE_SIZE;
 /// A bitmask that gives the page containing a given address.
 pub const PAGE_MASK: usize = !(PAGE_SIZE - 1);
 
+/// Round up the given number to the next multiple of [`PAGE_SIZE`].
+///
+/// It is incorrect to pass an address where the next multiple of [`PAGE_SIZE`] doesn't fit in a
+/// [`usize`].
+pub const fn page_align(addr: usize) -> usize {
+    // Parentheses around `PAGE_SIZE - 1` to avoid triggering overflow sanitizers in the wrong
+    // cases.
+    (addr + (PAGE_SIZE - 1)) & PAGE_MASK
+}
+
+/// Round down the given number to the nearest multiple of [`PAGE_SIZE`].
+#[inline(always)]
+pub const fn page_align_down(addr: usize) -> usize {
+    addr & PAGE_MASK
+}
+
+/// Extract the offset within the page from the full address.
+#[inline(always)]
+pub const fn offset_in_page(addr: usize) -> usize {
+    addr & !PAGE_MASK
+}
+
+/// Returns whether or not the given address falls on a page boundary.
+#[inline(always)]
+pub const fn is_page_aligned(addr: usize) -> bool {
+    offset_in_page(addr) == 0
+}
+
 /// A pointer to a page that owns the page allocation.
 ///
 /// # Invariants
@@ -61,6 +89,7 @@ impl Page {
     /// let page = Page::alloc_page(GFP_KERNEL | __GFP_ZERO)?;
     /// # Ok(()) }
     /// ```
+    #[inline]
     pub fn alloc_page(flags: Flags) -> Result<Self, AllocError> {
         // SAFETY: Depending on the value of `gfp_flags`, this call may sleep. Other than that, it
         // is always safe to call this method.
@@ -74,6 +103,12 @@ impl Page {
     /// Returns a raw pointer to the page.
     pub fn as_ptr(&self) -> *mut bindings::page {
         self.page.as_ptr()
+    }
+
+    /// Get the node id containing this page.
+    pub fn nid(&self) -> i32 {
+        // SAFETY: Always safe to call with a valid page.
+        unsafe { bindings::page_to_nid(self.as_ptr()) }
     }
 
     /// Runs a piece of code with this page mapped to an address.
@@ -243,6 +278,7 @@ impl Page {
 }
 
 impl Drop for Page {
+    #[inline]
     fn drop(&mut self) {
         // SAFETY: By the type invariants, we have ownership of the page and can free it.
         unsafe { bindings::__free_pages(self.page.as_ptr(), 0) };

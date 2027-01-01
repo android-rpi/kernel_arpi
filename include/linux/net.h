@@ -23,10 +23,14 @@
 #include <linux/fs.h>
 #include <linux/mm.h>
 #include <linux/sockptr.h>
+#include <linux/android_kabi.h>
+#ifndef __GENKSYMS__
 #include <linux/uio.h>
+#endif
 
 #include <uapi/linux/net.h>
 
+#ifndef __GENKSYMS__
 /**
  * struct sockopt - socket option value container
  * @iter_in: iov_iter for reading optval with the content from the caller.
@@ -46,6 +50,7 @@ typedef struct sockopt {
 	struct iov_iter iter_out;
 	int optlen;
 } sockopt_t;
+#endif
 
 struct poll_table_struct;
 struct pipe_inode_info;
@@ -215,8 +220,6 @@ struct proto_ops {
 				      unsigned int optlen);
 	int		(*getsockopt)(struct socket *sock, int level,
 				      int optname, char __user *optval, int __user *optlen);
-	int		(*getsockopt_iter)(struct socket *sock, int level,
-					   int optname, sockopt_t *opt);
 	void		(*show_fdinfo)(struct seq_file *m, struct socket *sock);
 	int		(*sendmsg)   (struct socket *sock, struct msghdr *m,
 				      size_t total_len);
@@ -248,6 +251,11 @@ struct proto_ops {
 	int		(*sendmsg_locked)(struct sock *sk, struct msghdr *msg,
 					  size_t size);
 	int		(*set_rcvlowat)(struct sock *sk, int val);
+
+	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_RESERVE(2);
+	ANDROID_KABI_RESERVE(3);
+	ANDROID_KABI_RESERVE(4);
 };
 
 #define DECLARE_SOCKADDR(type, dst, src)	\

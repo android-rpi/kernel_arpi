@@ -37,20 +37,16 @@ struct folio_queue {
 #if PAGEVEC_SIZE > BITS_PER_LONG
 #error marks is not big enough
 #endif
-	unsigned int		rreq_id;
-	unsigned int		debug_id;
 };
 
 /**
  * folioq_init - Initialise a folio queue segment
  * @folioq: The segment to initialise
- * @rreq_id: The request identifier to use in tracelines.
  *
- * Initialise a folio queue segment and set an identifier to be used in traces.
- *
- * Note that the folio pointers are left uninitialised.
+ * Initialise a folio queue segment.  Note that the folio pointers are
+ * left uninitialised.
  */
-static inline void folioq_init(struct folio_queue *folioq, unsigned int rreq_id)
+static inline void folioq_init(struct folio_queue *folioq)
 {
 	folio_batch_init(&folioq->vec);
 	folioq->next = NULL;
@@ -58,8 +54,6 @@ static inline void folioq_init(struct folio_queue *folioq, unsigned int rreq_id)
 	folioq->marks = 0;
 	folioq->marks2 = 0;
 	folioq->marks3 = 0;
-	folioq->rreq_id = rreq_id;
-	folioq->debug_id = 0;
 }
 
 /**

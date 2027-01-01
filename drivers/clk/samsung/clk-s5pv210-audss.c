@@ -35,7 +35,7 @@ static unsigned long reg_save[][2] = {
 	{ASS_CLK_GATE, 0},
 };
 
-static int s5pv210_audss_clk_suspend(void *data)
+static int s5pv210_audss_clk_suspend(void)
 {
 	int i;
 
@@ -45,7 +45,7 @@ static int s5pv210_audss_clk_suspend(void *data)
 	return 0;
 }
 
-static void s5pv210_audss_clk_resume(void *data)
+static void s5pv210_audss_clk_resume(void)
 {
 	int i;
 
@@ -53,13 +53,9 @@ static void s5pv210_audss_clk_resume(void *data)
 		writel(reg_save[i][1], reg_base + reg_save[i][0]);
 }
 
-static const struct syscore_ops s5pv210_audss_clk_syscore_ops = {
+static struct syscore_ops s5pv210_audss_clk_syscore_ops = {
 	.suspend	= s5pv210_audss_clk_suspend,
 	.resume		= s5pv210_audss_clk_resume,
-};
-
-static struct syscore s5pv210_audss_clk_syscore = {
-	.ops = &s5pv210_audss_clk_syscore_ops,
 };
 #endif /* CONFIG_PM_SLEEP */
 
@@ -178,7 +174,7 @@ static int s5pv210_audss_clk_probe(struct platform_device *pdev)
 	}
 
 #ifdef CONFIG_PM_SLEEP
-	register_syscore(&s5pv210_audss_clk_syscore);
+	register_syscore_ops(&s5pv210_audss_clk_syscore_ops);
 #endif
 
 	return 0;

@@ -182,7 +182,7 @@ void fw_devlink_purge_absent_suppliers(struct fwnode_handle *fwnode)
 	if (fwnode->dev)
 		return;
 
-	fwnode_set_flag(fwnode, FWNODE_FLAG_NOT_DEVICE);
+	fwnode->flags |= FWNODE_FLAG_NOT_DEVICE;
 	fwnode_links_purge_consumers(fwnode);
 
 	fwnode_for_each_available_child_node(fwnode, child)
@@ -228,7 +228,7 @@ static void __fw_devlink_pickup_dangling_consumers(struct fwnode_handle *fwnode,
 	if (fwnode->dev && fwnode->dev->bus)
 		return;
 
-	fwnode_set_flag(fwnode, FWNODE_FLAG_NOT_DEVICE);
+	fwnode->flags |= FWNODE_FLAG_NOT_DEVICE;
 	__fwnode_links_move_consumers(fwnode, new_sup);
 
 	fwnode_for_each_available_child_node(fwnode, child)
@@ -263,7 +263,7 @@ void fw_devlink_refresh_fwnode(struct fwnode_handle *fwnode)
 	 */
 	fwnode_handle_get(fwnode);
 	do {
-		if (fwnode_test_flag(fwnode, FWNODE_FLAG_NOT_DEVICE))
+		if (fwnode->flags & FWNODE_FLAG_NOT_DEVICE)
 			continue;
 
 		dev = get_dev_from_fwnode(fwnode);
@@ -360,7 +360,7 @@ static bool device_is_ancestor(struct device *dev, struct device *target)
 #define DL_MARKER_FLAGS		(DL_FLAG_INFERRED | \
 				 DL_FLAG_CYCLE | \
 				 DL_FLAG_MANAGED)
-static inline bool device_link_flag_is_sync_state_only(u32 flags)
+bool device_link_flag_is_sync_state_only(u32 flags)
 {
 	return (flags & ~DL_MARKER_FLAGS) == DL_FLAG_SYNC_STATE_ONLY;
 }
@@ -533,9 +533,9 @@ static ssize_t auto_remove_on_show(struct device *dev,
 	struct device_link *link = to_devlink(dev);
 	const char *output;
 
-	if (device_link_test(link, DL_FLAG_AUTOREMOVE_SUPPLIER))
+	if (link->flags & DL_FLAG_AUTOREMOVE_SUPPLIER)
 		output = "supplier unbind";
-	else if (device_link_test(link, DL_FLAG_AUTOREMOVE_CONSUMER))
+	else if (link->flags & DL_FLAG_AUTOREMOVE_CONSUMER)
 		output = "consumer unbind";
 	else
 		output = "never";
@@ -549,7 +549,7 @@ static ssize_t runtime_pm_show(struct device *dev,
 {
 	struct device_link *link = to_devlink(dev);
 
-	return sysfs_emit(buf, "%d\n", device_link_test(link, DL_FLAG_PM_RUNTIME));
+	return sysfs_emit(buf, "%d\n", !!(link->flags & DL_FLAG_PM_RUNTIME));
 }
 static DEVICE_ATTR_RO(runtime_pm);
 
@@ -558,7 +558,8 @@ static ssize_t sync_state_only_show(struct device *dev,
 {
 	struct device_link *link = to_devlink(dev);
 
-	return sysfs_emit(buf, "%d\n", device_link_test(link, DL_FLAG_SYNC_STATE_ONLY));
+	return sysfs_emit(buf, "%d\n",
+			  !!(link->flags & DL_FLAG_SYNC_STATE_ONLY));
 }
 static DEVICE_ATTR_RO(sync_state_only);
 
@@ -864,12 +865,12 @@ struct device_link *device_link_add(struct device *consumer,
 		if (link->consumer != consumer)
 			continue;
 
-		if (device_link_test(link, DL_FLAG_INFERRED) &&
+		if (link->flags & DL_FLAG_INFERRED &&
 		    !(flags & DL_FLAG_INFERRED))
 			link->flags &= ~DL_FLAG_INFERRED;
 
 		if (flags & DL_FLAG_PM_RUNTIME) {
-			if (!device_link_test(link, DL_FLAG_PM_RUNTIME)) {
+			if (!(link->flags & DL_FLAG_PM_RUNTIME)) {
 				pm_runtime_new_link(consumer);
 				link->flags |= DL_FLAG_PM_RUNTIME;
 			}
@@ -879,8 +880,8 @@ struct device_link *device_link_add(struct device *consumer,
 
 		if (flags & DL_FLAG_STATELESS) {
 			kref_get(&link->kref);
-			if (device_link_test(link, DL_FLAG_SYNC_STATE_ONLY) &&
-			    !device_link_test(link, DL_FLAG_STATELESS)) {
+			if (link->flags & DL_FLAG_SYNC_STATE_ONLY &&
+			    !(link->flags & DL_FLAG_STATELESS)) {
 				link->flags |= DL_FLAG_STATELESS;
 				goto reorder;
 			} else {
@@ -895,7 +896,7 @@ struct device_link *device_link_add(struct device *consumer,
 		 * update the existing link to stay around longer.
 		 */
 		if (flags & DL_FLAG_AUTOREMOVE_SUPPLIER) {
-			if (device_link_test(link, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+			if (link->flags & DL_FLAG_AUTOREMOVE_CONSUMER) {
 				link->flags &= ~DL_FLAG_AUTOREMOVE_CONSUMER;
 				link->flags |= DL_FLAG_AUTOREMOVE_SUPPLIER;
 			}
@@ -903,12 +904,12 @@ struct device_link *device_link_add(struct device *consumer,
 			link->flags &= ~(DL_FLAG_AUTOREMOVE_CONSUMER |
 					 DL_FLAG_AUTOREMOVE_SUPPLIER);
 		}
-		if (!device_link_test(link, DL_FLAG_MANAGED)) {
+		if (!(link->flags & DL_FLAG_MANAGED)) {
 			kref_get(&link->kref);
 			link->flags |= DL_FLAG_MANAGED;
 			device_link_init_status(link, consumer, supplier);
 		}
-		if (device_link_test(link, DL_FLAG_SYNC_STATE_ONLY) &&
+		if (link->flags & DL_FLAG_SYNC_STATE_ONLY &&
 		    !(flags & DL_FLAG_SYNC_STATE_ONLY)) {
 			link->flags &= ~DL_FLAG_SYNC_STATE_ONLY;
 			goto reorder;
@@ -1012,7 +1013,7 @@ static void __device_link_del(struct kref *kref)
 
 static void device_link_put_kref(struct device_link *link)
 {
-	if (device_link_test(link, DL_FLAG_STATELESS))
+	if (link->flags & DL_FLAG_STATELESS)
 		kref_put(&link->kref, __device_link_del);
 	else if (!device_is_registered(link->consumer))
 		__device_link_del(&link->kref);
@@ -1076,7 +1077,7 @@ static void device_links_missing_supplier(struct device *dev)
 		if (link->supplier->links.status == DL_DEV_DRIVER_BOUND) {
 			WRITE_ONCE(link->status, DL_STATE_AVAILABLE);
 		} else {
-			WARN_ON(!device_link_test(link, DL_FLAG_SYNC_STATE_ONLY));
+			WARN_ON(!(link->flags & DL_FLAG_SYNC_STATE_ONLY));
 			WRITE_ONCE(link->status, DL_STATE_DORMANT);
 		}
 	}
@@ -1085,7 +1086,7 @@ static void device_links_missing_supplier(struct device *dev)
 static bool dev_is_best_effort(struct device *dev)
 {
 	return (fw_devlink_best_effort && dev->can_match) ||
-		(dev->fwnode && fwnode_test_flag(dev->fwnode, FWNODE_FLAG_BEST_EFFORT));
+		(dev->fwnode && (dev->fwnode->flags & FWNODE_FLAG_BEST_EFFORT));
 }
 
 static struct fwnode_handle *fwnode_links_check_suppliers(
@@ -1144,14 +1145,14 @@ int device_links_check_suppliers(struct device *dev)
 	device_links_write_lock();
 
 	list_for_each_entry(link, &dev->links.suppliers, c_node) {
-		if (!device_link_test(link, DL_FLAG_MANAGED))
+		if (!(link->flags & DL_FLAG_MANAGED))
 			continue;
 
 		if (link->status != DL_STATE_AVAILABLE &&
-		    !device_link_test(link, DL_FLAG_SYNC_STATE_ONLY)) {
+		    !(link->flags & DL_FLAG_SYNC_STATE_ONLY)) {
 
 			if (dev_is_best_effort(dev) &&
-			    device_link_test(link, DL_FLAG_INFERRED) &&
+			    link->flags & DL_FLAG_INFERRED &&
 			    !link->supplier->can_match) {
 				ret = -EAGAIN;
 				continue;
@@ -1200,7 +1201,7 @@ static void __device_links_queue_sync_state(struct device *dev,
 		return;
 
 	list_for_each_entry(link, &dev->links.consumers, s_node) {
-		if (!device_link_test(link, DL_FLAG_MANAGED))
+		if (!(link->flags & DL_FLAG_MANAGED))
 			continue;
 		if (link->status != DL_STATE_ACTIVE)
 			return;
@@ -1340,7 +1341,7 @@ void device_links_force_bind(struct device *dev)
 	device_links_write_lock();
 
 	list_for_each_entry_safe(link, ln, &dev->links.suppliers, c_node) {
-		if (!device_link_test(link, DL_FLAG_MANAGED))
+		if (!(link->flags & DL_FLAG_MANAGED))
 			continue;
 
 		if (link->status != DL_STATE_AVAILABLE) {
@@ -1393,7 +1394,7 @@ void device_links_driver_bound(struct device *dev)
 	device_links_write_lock();
 
 	list_for_each_entry(link, &dev->links.consumers, s_node) {
-		if (!device_link_test(link, DL_FLAG_MANAGED))
+		if (!(link->flags & DL_FLAG_MANAGED))
 			continue;
 
 		/*
@@ -1409,7 +1410,7 @@ void device_links_driver_bound(struct device *dev)
 		WARN_ON(link->status != DL_STATE_DORMANT);
 		WRITE_ONCE(link->status, DL_STATE_AVAILABLE);
 
-		if (device_link_test(link, DL_FLAG_AUTOPROBE_CONSUMER))
+		if (link->flags & DL_FLAG_AUTOPROBE_CONSUMER)
 			driver_deferred_probe_add(link->consumer);
 	}
 
@@ -1421,11 +1422,11 @@ void device_links_driver_bound(struct device *dev)
 	list_for_each_entry_safe(link, ln, &dev->links.suppliers, c_node) {
 		struct device *supplier;
 
-		if (!device_link_test(link, DL_FLAG_MANAGED))
+		if (!(link->flags & DL_FLAG_MANAGED))
 			continue;
 
 		supplier = link->supplier;
-		if (device_link_test(link, DL_FLAG_SYNC_STATE_ONLY)) {
+		if (link->flags & DL_FLAG_SYNC_STATE_ONLY) {
 			/*
 			 * When DL_FLAG_SYNC_STATE_ONLY is set, it means no
 			 * other DL_MANAGED_LINK_FLAGS have been set. So, it's
@@ -1433,7 +1434,7 @@ void device_links_driver_bound(struct device *dev)
 			 */
 			device_link_drop_managed(link);
 		} else if (dev_is_best_effort(dev) &&
-			   device_link_test(link, DL_FLAG_INFERRED) &&
+			   link->flags & DL_FLAG_INFERRED &&
 			   link->status != DL_STATE_CONSUMER_PROBE &&
 			   !link->supplier->can_match) {
 			/*
@@ -1485,10 +1486,10 @@ static void __device_links_no_driver(struct device *dev)
 	struct device_link *link, *ln;
 
 	list_for_each_entry_safe_reverse(link, ln, &dev->links.suppliers, c_node) {
-		if (!device_link_test(link, DL_FLAG_MANAGED))
+		if (!(link->flags & DL_FLAG_MANAGED))
 			continue;
 
-		if (device_link_test(link, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+		if (link->flags & DL_FLAG_AUTOREMOVE_CONSUMER) {
 			device_link_drop_managed(link);
 			continue;
 		}
@@ -1500,8 +1501,7 @@ static void __device_links_no_driver(struct device *dev)
 		if (link->supplier->links.status == DL_DEV_DRIVER_BOUND) {
 			WRITE_ONCE(link->status, DL_STATE_AVAILABLE);
 		} else {
-			WARN_ON(link->supplier->links.status != DL_DEV_UNBINDING &&
-				!device_link_test(link, DL_FLAG_SYNC_STATE_ONLY));
+			WARN_ON(!(link->flags & DL_FLAG_SYNC_STATE_ONLY));
 			WRITE_ONCE(link->status, DL_STATE_DORMANT);
 		}
 	}
@@ -1526,7 +1526,7 @@ void device_links_no_driver(struct device *dev)
 	device_links_write_lock();
 
 	list_for_each_entry(link, &dev->links.consumers, s_node) {
-		if (!device_link_test(link, DL_FLAG_MANAGED))
+		if (!(link->flags & DL_FLAG_MANAGED))
 			continue;
 
 		/*
@@ -1563,10 +1563,10 @@ void device_links_driver_cleanup(struct device *dev)
 	device_links_write_lock();
 
 	list_for_each_entry_safe(link, ln, &dev->links.consumers, s_node) {
-		if (!device_link_test(link, DL_FLAG_MANAGED))
+		if (!(link->flags & DL_FLAG_MANAGED))
 			continue;
 
-		WARN_ON(device_link_test(link, DL_FLAG_AUTOREMOVE_CONSUMER));
+		WARN_ON(link->flags & DL_FLAG_AUTOREMOVE_CONSUMER);
 		WARN_ON(link->status != DL_STATE_SUPPLIER_UNBIND);
 
 		/*
@@ -1575,7 +1575,7 @@ void device_links_driver_cleanup(struct device *dev)
 		 * has moved to DL_STATE_SUPPLIER_UNBIND.
 		 */
 		if (link->status == DL_STATE_SUPPLIER_UNBIND &&
-		    device_link_test(link, DL_FLAG_AUTOREMOVE_SUPPLIER))
+		    link->flags & DL_FLAG_AUTOREMOVE_SUPPLIER)
 			device_link_drop_managed(link);
 
 		WRITE_ONCE(link->status, DL_STATE_DORMANT);
@@ -1609,7 +1609,7 @@ bool device_links_busy(struct device *dev)
 	device_links_write_lock();
 
 	list_for_each_entry(link, &dev->links.consumers, s_node) {
-		if (!device_link_test(link, DL_FLAG_MANAGED))
+		if (!(link->flags & DL_FLAG_MANAGED))
 			continue;
 
 		if (link->status == DL_STATE_CONSUMER_PROBE
@@ -1651,8 +1651,8 @@ void device_links_unbind_consumers(struct device *dev)
 	list_for_each_entry(link, &dev->links.consumers, s_node) {
 		enum device_link_state status;
 
-		if (!device_link_test(link, DL_FLAG_MANAGED) ||
-		    device_link_test(link, DL_FLAG_SYNC_STATE_ONLY))
+		if (!(link->flags & DL_FLAG_MANAGED) ||
+		    link->flags & DL_FLAG_SYNC_STATE_ONLY)
 			continue;
 
 		status = link->status;
@@ -1789,11 +1789,11 @@ bool fw_devlink_is_strict(void)
 
 static void fw_devlink_parse_fwnode(struct fwnode_handle *fwnode)
 {
-	if (fwnode_test_flag(fwnode, FWNODE_FLAG_LINKS_ADDED))
+	if (fwnode->flags & FWNODE_FLAG_LINKS_ADDED)
 		return;
 
 	fwnode_call_int_op(fwnode, add_links);
-	fwnode_set_flag(fwnode, FWNODE_FLAG_LINKS_ADDED);
+	fwnode->flags |= FWNODE_FLAG_LINKS_ADDED;
 }
 
 static void fw_devlink_parse_fwtree(struct fwnode_handle *fwnode)
@@ -1808,7 +1808,7 @@ static void fw_devlink_parse_fwtree(struct fwnode_handle *fwnode)
 
 static void fw_devlink_relax_link(struct device_link *link)
 {
-	if (!device_link_test(link, DL_FLAG_INFERRED))
+	if (!(link->flags & DL_FLAG_INFERRED))
 		return;
 
 	if (device_link_flag_is_sync_state_only(link->flags))
@@ -1844,7 +1844,7 @@ static int fw_devlink_dev_sync_state(struct device *dev, void *data)
 	struct device_link *link = to_devlink(dev);
 	struct device *sup = link->supplier;
 
-	if (!device_link_test(link, DL_FLAG_MANAGED) ||
+	if (!(link->flags & DL_FLAG_MANAGED) ||
 	    link->status == DL_STATE_ACTIVE || sup->state_synced ||
 	    !dev_has_sync_state(sup))
 		return 0;
@@ -1951,7 +1951,7 @@ static bool fwnode_init_without_drv(struct fwnode_handle *fwnode)
 	struct device *dev;
 	bool ret;
 
-	if (!fwnode_test_flag(fwnode, FWNODE_FLAG_INITIALIZED))
+	if (!(fwnode->flags & FWNODE_FLAG_INITIALIZED))
 		return false;
 
 	dev = get_dev_from_fwnode(fwnode);
@@ -2067,10 +2067,10 @@ static bool __fw_devlink_relax_cycles(struct fwnode_handle *con_handle,
 	 * We aren't trying to find all cycles. Just a cycle between con and
 	 * sup_handle.
 	 */
-	if (fwnode_test_flag(sup_handle, FWNODE_FLAG_VISITED))
+	if (sup_handle->flags & FWNODE_FLAG_VISITED)
 		return false;
 
-	fwnode_set_flag(sup_handle, FWNODE_FLAG_VISITED);
+	sup_handle->flags |= FWNODE_FLAG_VISITED;
 
 	/* Termination condition. */
 	if (sup_handle == con_handle) {
@@ -2126,7 +2126,7 @@ static bool __fw_devlink_relax_cycles(struct fwnode_handle *con_handle,
 		 * such due to a cycle.
 		 */
 		if (device_link_flag_is_sync_state_only(dev_link->flags) &&
-		    !device_link_test(dev_link, DL_FLAG_CYCLE))
+		    !(dev_link->flags & DL_FLAG_CYCLE))
 			continue;
 
 		if (__fw_devlink_relax_cycles(con_handle,
@@ -2140,7 +2140,7 @@ static bool __fw_devlink_relax_cycles(struct fwnode_handle *con_handle,
 	}
 
 out:
-	fwnode_clear_flag(sup_handle, FWNODE_FLAG_VISITED);
+	sup_handle->flags &= ~FWNODE_FLAG_VISITED;
 	put_device(sup_dev);
 	put_device(con_dev);
 	put_device(par_dev);
@@ -2193,7 +2193,7 @@ static int fw_devlink_create_devlink(struct device *con,
 	 * When such a flag is set, we can't create device links where P is the
 	 * supplier of C as that would delay the probe of C.
 	 */
-	if (fwnode_test_flag(sup_handle, FWNODE_FLAG_NEEDS_CHILD_BOUND_ON_ADD) &&
+	if (sup_handle->flags & FWNODE_FLAG_NEEDS_CHILD_BOUND_ON_ADD &&
 	    fwnode_is_ancestor_of(sup_handle, con->fwnode))
 		return -EINVAL;
 
@@ -2216,7 +2216,7 @@ static int fw_devlink_create_devlink(struct device *con,
 	else
 		flags = FW_DEVLINK_FLAGS_PERMISSIVE;
 
-	if (fwnode_test_flag(sup_handle, FWNODE_FLAG_NOT_DEVICE))
+	if (sup_handle->flags & FWNODE_FLAG_NOT_DEVICE)
 		sup_dev = fwnode_get_next_parent_dev(sup_handle);
 	else
 		sup_dev = get_dev_from_fwnode(sup_handle);
@@ -2228,7 +2228,7 @@ static int fw_devlink_create_devlink(struct device *con,
 		 * supplier device indefinitely.
 		 */
 		if (sup_dev->links.status == DL_DEV_NO_DRIVER &&
-		    fwnode_test_flag(sup_handle, FWNODE_FLAG_INITIALIZED)) {
+		    sup_handle->flags & FWNODE_FLAG_INITIALIZED) {
 			dev_dbg(con,
 				"Not linking %pfwf - dev might never probe\n",
 				sup_handle);
@@ -2622,7 +2622,6 @@ static void device_release(struct kobject *kobj)
 	devres_release_all(dev);
 
 	kfree(dev->dma_range_map);
-	kfree(dev->driver_override.name);
 
 	if (dev->release)
 		dev->release(dev);
@@ -3228,7 +3227,6 @@ void device_initialize(struct device *dev)
 	kobject_init(&dev->kobj, &device_ktype);
 	INIT_LIST_HEAD(&dev->dma_pools);
 	mutex_init(&dev->mutex);
-	spin_lock_init(&dev->driver_override.lock);
 	lockdep_set_novalidate_class(&dev->mutex);
 	spin_lock_init(&dev->devres_lock);
 	INIT_LIST_HEAD(&dev->devres_head);
@@ -3755,21 +3753,6 @@ int device_add(struct device *dev)
 		dev->fwnode->dev = dev;
 		fw_devlink_link_device(dev);
 	}
-
-	/*
-	 * The moment the device was linked into the bus's "klist_devices" in
-	 * bus_add_device() then it's possible that probe could have been
-	 * attempted in a different thread via userspace loading a driver
-	 * matching the device. "ready_to_probe" being unset would have
-	 * blocked those attempts. Now that all of the above initialization has
-	 * happened, unblock probe. If probe happens through another thread
-	 * after this point but before bus_probe_device() runs then it's fine.
-	 * bus_probe_device() -> device_initial_probe() -> __device_attach()
-	 * will notice (under device_lock) that the device is already bound.
-	 */
-	device_lock(dev);
-	dev_set_ready_to_probe(dev);
-	device_unlock(dev);
 
 	bus_probe_device(dev);
 

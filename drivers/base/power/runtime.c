@@ -13,6 +13,7 @@
 #include <linux/pm_wakeirq.h>
 #include <linux/rculist.h>
 #include <trace/events/rpm.h>
+#include <trace/hooks/dtask.h>
 
 #include "../base.h"
 #include "power.h"
@@ -290,7 +291,7 @@ static int rpm_get_suppliers(struct device *dev)
 				device_links_read_lock_held()) {
 		int retval;
 
-		if (!device_link_test(link, DL_FLAG_PM_RUNTIME))
+		if (!(link->flags & DL_FLAG_PM_RUNTIME))
 			continue;
 
 		retval = pm_runtime_get_sync(link->supplier);
@@ -331,7 +332,7 @@ static void __rpm_put_suppliers(struct device *dev, bool try_to_suspend)
 
 	list_for_each_entry_rcu(link, &dev->links.suppliers, c_node,
 				device_links_read_lock_held()) {
-		if (!device_link_test(link, DL_FLAG_PM_RUNTIME))
+		if (!(link->flags & DL_FLAG_PM_RUNTIME))
 			continue;
 
 		pm_runtime_release_supplier(link);
@@ -352,7 +353,7 @@ static void rpm_suspend_suppliers(struct device *dev)
 
 	list_for_each_entry_rcu(link, &dev->links.suppliers, c_node,
 				device_links_read_lock_held())
-		if (device_link_test(link, DL_FLAG_PM_RUNTIME))
+		if (link->flags & DL_FLAG_PM_RUNTIME)
 			pm_request_idle(link->supplier);
 
 	device_links_read_unlock(idx);
@@ -452,8 +453,16 @@ static int rpm_callback(int (*cb)(struct device *), struct device *dev)
 		retval = __rpm_callback(cb, dev);
 	}
 
-	dev->power.runtime_error = retval;
-	return retval != -EACCES ? retval : -EIO;
+	/*
+	 * Since -EACCES means that runtime PM is disabled for the given device,
+	 * it should not be returned by runtime PM callbacks.  If it is returned
+	 * nevertheless, assume it to be a transient error and convert it to
+	 * -EAGAIN.
+	 */
+	if (retval == -EACCES)
+		retval = -EAGAIN;
+
+	return retval;
 }
 
 /**
@@ -646,7 +655,9 @@ static int rpm_suspend(struct device *dev, int rpmflags)
 
 			spin_unlock_irq(&dev->power.lock);
 
+			trace_android_vh_rpm_suspend_wait_start(dev);
 			schedule();
+			trace_android_vh_rpm_suspend_wait_finish(dev);
 
 			spin_lock_irq(&dev->power.lock);
 		}
@@ -729,21 +740,21 @@ static int rpm_suspend(struct device *dev, int rpmflags)
 	dev->power.deferred_resume = false;
 	wake_up_all(&dev->power.wait_queue);
 
-	if (retval == -EAGAIN || retval == -EBUSY) {
-		dev->power.runtime_error = 0;
+	if (retval != -EAGAIN && retval != -EBUSY)
+		dev->power.runtime_error = retval;
 
-		/*
-		 * If the callback routine failed an autosuspend, and
-		 * if the last_busy time has been updated so that there
-		 * is a new autosuspend expiration time, automatically
-		 * reschedule another autosuspend.
-		 */
-		if ((rpmflags & RPM_AUTO) &&
-		    pm_runtime_autosuspend_expiration(dev) != 0)
-			goto repeat;
-	} else {
-		pm_runtime_cancel_pending(dev);
-	}
+	/*
+	 * On transient errors, if the callback routine failed an autosuspend,
+	 * and if the last_busy time has been updated so that there is a new
+	 * autosuspend expiration time, automatically reschedule another
+	 * autosuspend.
+	 */
+	if (!dev->power.runtime_error && (rpmflags & RPM_AUTO) &&
+	    pm_runtime_autosuspend_expiration(dev) != 0)
+		goto repeat;
+
+	pm_runtime_cancel_pending(dev);
+
 	goto out;
 }
 
@@ -841,7 +852,9 @@ static int rpm_resume(struct device *dev, int rpmflags)
 
 			spin_unlock_irq(&dev->power.lock);
 
+			trace_android_vh_rpm_resume_wait_start(dev);
 			schedule();
+			trace_android_vh_rpm_resume_wait_finish(dev);
 
 			spin_lock_irq(&dev->power.lock);
 		}
@@ -1479,26 +1492,6 @@ int pm_runtime_barrier(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(pm_runtime_barrier);
 
-void pm_runtime_block_if_disabled(struct device *dev)
-{
-	spin_lock_irq(&dev->power.lock);
-
-	if (dev->power.disable_depth && dev->power.last_status == RPM_INVALID)
-		dev->power.last_status = RPM_BLOCKED;
-
-	spin_unlock_irq(&dev->power.lock);
-}
-
-void pm_runtime_unblock(struct device *dev)
-{
-	spin_lock_irq(&dev->power.lock);
-
-	if (dev->power.last_status == RPM_BLOCKED)
-		dev->power.last_status = RPM_INVALID;
-
-	spin_unlock_irq(&dev->power.lock);
-}
-
 void __pm_runtime_disable(struct device *dev, bool check_resume)
 {
 	spin_lock_irq(&dev->power.lock);
@@ -1557,10 +1550,6 @@ void pm_runtime_enable(struct device *dev)
 	if (--dev->power.disable_depth > 0)
 		goto out;
 
-	if (dev->power.last_status == RPM_BLOCKED) {
-		dev_warn(dev, "Attempt to enable runtime PM when it is blocked\n");
-		dump_stack();
-	}
 	dev->power.last_status = RPM_INVALID;
 	dev->power.accounting_timestamp = ktime_get_mono_fast_ns();
 
@@ -1599,23 +1588,6 @@ int devm_pm_runtime_set_active_enabled(struct device *dev)
 	return devm_pm_runtime_enable(dev);
 }
 EXPORT_SYMBOL_GPL(devm_pm_runtime_set_active_enabled);
-
-bool pm_runtime_blocked(struct device *dev)
-{
-	bool ret;
-
-	/*
-	 * dev->power.last_status is a bit field, so in case it is updated via
-	 * RMW, read it under the spin lock.
-	 */
-	spin_lock_irq(&dev->power.lock);
-
-	ret = dev->power.last_status == RPM_BLOCKED;
-
-	spin_unlock_irq(&dev->power.lock);
-
-	return ret;
-}
 
 static void pm_runtime_disable_action(void *data)
 {
@@ -1910,7 +1882,7 @@ void pm_runtime_get_suppliers(struct device *dev)
 
 	list_for_each_entry_rcu(link, &dev->links.suppliers, c_node,
 				device_links_read_lock_held())
-		if (device_link_test(link, DL_FLAG_PM_RUNTIME)) {
+		if (link->flags & DL_FLAG_PM_RUNTIME) {
 			link->supplier_preactivated = true;
 			pm_runtime_get_sync(link->supplier);
 		}
@@ -1964,7 +1936,7 @@ static void pm_runtime_drop_link_count(struct device *dev)
  */
 void pm_runtime_drop_link(struct device_link *link)
 {
-	if (!device_link_test(link, DL_FLAG_PM_RUNTIME))
+	if (!(link->flags & DL_FLAG_PM_RUNTIME))
 		return;
 
 	pm_runtime_drop_link_count(link->consumer);

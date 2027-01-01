@@ -1,14 +1,22 @@
 config DMABUF_HEAPS_SYSTEM
-	bool "DMA-BUF System Heap"
+	tristate "DMA-BUF System Heap"
 	depends on DMABUF_HEAPS
 	help
 	  Choose this option to enable the system dmabuf heap. The system heap
 	  is backed by pages from the buddy allocator. If in doubt, say Y.
 
 config DMABUF_HEAPS_CMA
-	bool "DMA-BUF CMA Heap"
+	tristate "DMA-BUF CMA Heap"
 	depends on DMABUF_HEAPS && DMA_CMA
 	help
 	  Choose this option to enable dma-buf CMA heap. This heap is backed
 	  by the Contiguous Memory Allocator (CMA). If your system has these
 	  regions, you should say Y here.
+
+config DMABUF_HEAPS_TEGRA_VPR_INIT
+	bool "NVIDIA Tegra VPR reserved-memory initialization"
+	depends on DMABUF_HEAPS && DMA_CMA
+	help
+	  Initialize the reserved-memory region used by the NVIDIA Tegra Video
+	  Protection Region (VPR). This must be built into the kernel so a
+	  vendor module can provide the VPR DMA-BUF heap after early boot.

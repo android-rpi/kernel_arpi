@@ -19,6 +19,7 @@
 #include <linux/memblock.h>
 #include <linux/err.h>
 #include <linux/mm.h>
+#include <linux/module.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/log2.h>
@@ -26,14 +27,31 @@
 #include <linux/highmem.h>
 #include <linux/io.h>
 #include <linux/kmemleak.h>
+#include <linux/sched.h>
+#include <linux/jiffies.h>
+#include <linux/gcma.h>
+#define CREATE_TRACE_POINTS
 #include <trace/events/cma.h>
+#undef CREATE_TRACE_POINTS
+#include <trace/hooks/mm.h>
 
 #include "internal.h"
 #include "cma.h"
 
+#undef CREATE_TRACE_POINTS
+#ifndef __GENKSYMS__
+#include <trace/hooks/mm.h>
+#endif
+
+EXPORT_TRACEPOINT_SYMBOL_GPL(cma_alloc_start);
+EXPORT_TRACEPOINT_SYMBOL_GPL(cma_alloc_finish);
+EXPORT_TRACEPOINT_SYMBOL_GPL(cma_alloc_busy_retry);
+EXPORT_TRACEPOINT_SYMBOL_GPL(cma_release);
+
 struct cma cma_areas[MAX_CMA_AREAS];
 unsigned cma_area_count;
-static DEFINE_MUTEX(cma_mutex);
+DEFINE_MUTEX(cma_mutex);
+EXPORT_SYMBOL_GPL(cma_mutex);
 
 phys_addr_t cma_get_base(const struct cma *cma)
 {
@@ -49,6 +67,7 @@ const char *cma_get_name(const struct cma *cma)
 {
 	return cma->name;
 }
+EXPORT_SYMBOL_GPL(cma_get_name);
 
 static unsigned long cma_bitmap_aligned_mask(const struct cma *cma,
 					     unsigned int align_order)
@@ -111,9 +130,14 @@ static void __init cma_activate_area(struct cma *cma)
 			goto not_in_zone;
 	}
 
-	for (pfn = base_pfn; pfn < base_pfn + cma->count;
-	     pfn += pageblock_nr_pages)
-		init_cma_reserved_pageblock(pfn_to_page(pfn));
+	if (cma->gcma) {
+		register_gcma_area(cma->name, PFN_PHYS(base_pfn),
+				   cma->count << PAGE_SHIFT);
+	} else {
+		for (pfn = base_pfn; pfn < base_pfn + cma->count;
+		     pfn += pageblock_nr_pages)
+			init_cma_reserved_pageblock(pfn_to_page(pfn));
+	}
 
 	spin_lock_init(&cma->lock);
 
@@ -121,6 +145,8 @@ static void __init cma_activate_area(struct cma *cma)
 	INIT_HLIST_HEAD(&cma->mem_head);
 	spin_lock_init(&cma->mem_head_lock);
 #endif
+
+	android_init_vendor_data(cma, 1);
 
 	return;
 
@@ -169,7 +195,7 @@ void __init cma_reserve_pages_on_error(struct cma *cma)
 int __init cma_init_reserved_mem(phys_addr_t base, phys_addr_t size,
 				 unsigned int order_per_bit,
 				 const char *name,
-				 struct cma **res_cma)
+				 struct cma **res_cma, bool gcma)
 {
 	struct cma *cma;
 
@@ -195,11 +221,13 @@ int __init cma_init_reserved_mem(phys_addr_t base, phys_addr_t size,
 	if (name)
 		snprintf(cma->name, CMA_MAX_NAME, name);
 	else
-		snprintf(cma->name, CMA_MAX_NAME,  "cma%d\n", cma_area_count);
+		snprintf(cma->name, CMA_MAX_NAME,
+			 gcma ? "gcma%d\n" : "cma%d\n", cma_area_count);
 
 	cma->base_pfn = PFN_DOWN(base);
 	cma->count = size >> PAGE_SHIFT;
 	cma->order_per_bit = order_per_bit;
+	cma->gcma = gcma;
 	*res_cma = cma;
 	cma_area_count++;
 	totalcma_pages += cma->count;
@@ -364,7 +392,8 @@ int __init cma_declare_contiguous_nid(phys_addr_t base,
 		base = addr;
 	}
 
-	ret = cma_init_reserved_mem(base, size, order_per_bit, name, res_cma);
+	ret = cma_init_reserved_mem(base, size, order_per_bit, name, res_cma,
+				    false);
 	if (ret)
 		goto free_mem;
 
@@ -405,45 +434,97 @@ static void cma_debug_show_areas(struct cma *cma)
 	spin_unlock_irq(&cma->lock);
 }
 
-static struct page *__cma_alloc(struct cma *cma, unsigned long count,
-				unsigned int align, gfp_t gfp)
+static struct page *__cma_alloc_range(struct cma *cma, unsigned long count,
+				      unsigned int align, gfp_t gfp,
+				      unsigned long range_start,
+				      unsigned long range_end, bool fixed)
 {
 	unsigned long mask, offset;
 	unsigned long pfn = -1;
-	unsigned long start = 0;
+	unsigned long start = range_start;
 	unsigned long bitmap_maxno, bitmap_no, bitmap_count;
 	unsigned long i;
 	struct page *page = NULL;
 	int ret = -ENOMEM;
 	const char *name = cma ? cma->name : NULL;
+	int num_attempts = 0;
+	int max_retries = 5;
+	bool bypass = false;
+	u64 stime = 0;
+
+	if (WARN_ON_ONCE((gfp & GFP_KERNEL) == 0 ||
+		(gfp & ~(GFP_KERNEL|__GFP_NOWARN|__GFP_NORETRY)) != 0))
+		return page;
+
+	/* A fixed-offset allocation must not be redirected by a vendor hook. */
+	if (!fixed)
+		trace_android_vh_cma_alloc_bypass(cma, count, align, gfp,
+					&page, &bypass);
+	trace_android_vh_cma_alloc_start(cma);
+
+	if (bypass)
+		return page;
 
 	trace_cma_alloc_start(name, count, align);
 
 	if (!cma || !cma->count || !cma->bitmap)
 		return page;
 
-	pr_debug("%s(cma %p, name: %s, count %lu, align %d)\n", __func__,
-		(void *)cma, cma->name, count, align);
+	pr_debug("%s(cma %p, name: %s, count %lu, align %d, start %lu, end %lu)\n",
+		 __func__, (void *)cma, cma->name, count, align,
+		 range_start, range_end);
 
 	if (!count)
 		return page;
 
 	mask = cma_bitmap_aligned_mask(cma, align);
 	offset = cma_bitmap_aligned_offset(cma, align);
-	bitmap_maxno = cma_bitmap_maxno(cma);
+	bitmap_maxno = range_end ? range_end : cma_bitmap_maxno(cma);
 	bitmap_count = cma_bitmap_pages_to_bits(cma, count);
 
-	if (bitmap_count > bitmap_maxno)
+	if (range_start > bitmap_maxno ||
+	    bitmap_count > bitmap_maxno - range_start)
 		return page;
 
+	trace_android_vh_cma_alloc_retry(cma->name, &max_retries);
+	trace_android_vh_cma_alloc_lat_start(&stime);
 	for (;;) {
 		spin_lock_irq(&cma->lock);
 		bitmap_no = bitmap_find_next_zero_area_off(cma->bitmap,
 				bitmap_maxno, start, bitmap_count, mask,
 				offset);
+#ifdef CONFIG_ANDROID_VENDOR_OEM_DATA
+		if (!fixed)
+			trace_android_rvh_bitmap_find_best_next_area(cma->bitmap,
+					bitmap_maxno, start, bitmap_count, mask,
+					offset, &bitmap_no,
+					cma->android_vendor_data1);
+#endif
 		if (bitmap_no >= bitmap_maxno) {
-			spin_unlock_irq(&cma->lock);
-			break;
+			if (!fixed && (num_attempts < max_retries) &&
+			    (ret == -EBUSY)) {
+				spin_unlock_irq(&cma->lock);
+
+				if (fatal_signal_pending(current) ||
+				    (gfp & __GFP_NORETRY))
+					break;
+
+				/*
+				 * Page may be momentarily pinned by some other
+				 * process which has been scheduled out, e.g.
+				 * in exit path, during unmap call, or process
+				 * fork and so cannot be freed there. Sleep
+				 * for 100ms and retry the allocation.
+				 */
+				start = range_start;
+				ret = -ENOMEM;
+				schedule_timeout_killable(msecs_to_jiffies(100));
+				num_attempts++;
+				continue;
+			} else {
+				spin_unlock_irq(&cma->lock);
+				break;
+			}
 		}
 		bitmap_set(cma->bitmap, bitmap_no, bitmap_count);
 		/*
@@ -455,7 +536,12 @@ static struct page *__cma_alloc(struct cma *cma, unsigned long count,
 
 		pfn = cma->base_pfn + (bitmap_no << cma->order_per_bit);
 		mutex_lock(&cma_mutex);
-		ret = alloc_contig_range(pfn, pfn + count, MIGRATE_CMA, gfp);
+		if (cma->gcma) {
+			gcma_alloc_range(pfn, pfn + count - 1);
+			ret = 0;
+		} else {
+			ret = alloc_contig_range(pfn, pfn + count, MIGRATE_CMA, gfp);
+		}
 		mutex_unlock(&cma_mutex);
 		if (ret == 0) {
 			page = pfn_to_page(pfn);
@@ -468,7 +554,7 @@ static struct page *__cma_alloc(struct cma *cma, unsigned long count,
 
 		pr_debug("%s(): memory range at pfn 0x%lx %p is busy, retrying\n",
 			 __func__, pfn, pfn_to_page(pfn));
-
+		trace_android_vh_cma_alloc_busy_info(&pfn);
 		trace_cma_alloc_busy_retry(cma->name, pfn, pfn_to_page(pfn),
 					   count, align);
 		/* try again with a bit different memory target */
@@ -486,6 +572,7 @@ static struct page *__cma_alloc(struct cma *cma, unsigned long count,
 	}
 
 	if (ret && !(gfp & __GFP_NOWARN)) {
+		trace_android_vh_cma_alloc_fail(cma->name, cma->count, count);
 		pr_err_ratelimited("%s: %s: alloc failed, req-size: %lu pages, ret: %d\n",
 				   __func__, cma->name, count, ret);
 		cma_debug_show_areas(cma);
@@ -493,6 +580,10 @@ static struct page *__cma_alloc(struct cma *cma, unsigned long count,
 
 	pr_debug("%s(): returned %p\n", __func__, page);
 	trace_cma_alloc_finish(name, pfn, page, count, align, ret);
+	trace_android_vh_cma_alloc_finish(cma);
+	trace_android_vh_cma_alloc_end(cma, pfn, page, count, align, ret);
+	trace_android_vh_cma_alloc_lat_end(stime, count);
+
 	if (page) {
 		count_vm_event(CMA_ALLOC_SUCCESS);
 		cma_sysfs_account_success_pages(cma, count);
@@ -503,6 +594,13 @@ static struct page *__cma_alloc(struct cma *cma, unsigned long count,
 
 	return page;
 }
+
+struct page *__cma_alloc(struct cma *cma, unsigned long count,
+			 unsigned int align, gfp_t gfp)
+{
+	return __cma_alloc_range(cma, count, align, gfp, 0, 0, false);
+}
+EXPORT_SYMBOL_GPL(__cma_alloc);
 
 /**
  * cma_alloc() - allocate pages from contiguous area
@@ -519,6 +617,43 @@ struct page *cma_alloc(struct cma *cma, unsigned long count,
 {
 	return __cma_alloc(cma, count, align, GFP_KERNEL | (no_warn ? __GFP_NOWARN : 0));
 }
+EXPORT_SYMBOL_GPL(cma_alloc);
+
+/**
+ * cma_alloc_at() - allocate pages from a contiguous area at a fixed offset
+ * @cma: Contiguous memory region for which the allocation is performed.
+ * @offset: Offset of the first page from the start of the CMA region.
+ * @count: Requested number of pages.
+ * @no_warn: Avoid printing a message about a failed allocation.
+ *
+ * Return the first page of the requested range, or %NULL if that exact range
+ * cannot be allocated.
+ */
+struct page *cma_alloc_at(struct cma *cma, unsigned long offset,
+			  unsigned long count, bool no_warn)
+{
+	unsigned long bitmap_count, bitmap_start, bitmap_end;
+	unsigned long pages_per_bit;
+	gfp_t gfp = GFP_KERNEL | (no_warn ? __GFP_NOWARN : 0);
+
+	if (!cma || !cma->count || !cma->bitmap || !count)
+		return NULL;
+
+	pages_per_bit = 1UL << cma->order_per_bit;
+	if (offset & (pages_per_bit - 1))
+		return NULL;
+
+	if (offset >= cma->count || count > cma->count - offset)
+		return NULL;
+
+	bitmap_start = offset >> cma->order_per_bit;
+	bitmap_count = cma_bitmap_pages_to_bits(cma, count);
+	bitmap_end = bitmap_start + bitmap_count;
+
+	return __cma_alloc_range(cma, count, 0, gfp, bitmap_start,
+				 bitmap_end, true);
+}
+EXPORT_SYMBOL_GPL(cma_alloc_at);
 
 struct folio *cma_alloc_folio(struct cma *cma, int order, gfp_t gfp)
 {
@@ -565,6 +700,7 @@ bool cma_release(struct cma *cma, const struct page *pages,
 		 unsigned long count)
 {
 	unsigned long pfn;
+	bool bypass = false;
 
 	if (!cma_pages_valid(cma, pages, count))
 		return false;
@@ -575,13 +711,21 @@ bool cma_release(struct cma *cma, const struct page *pages,
 
 	VM_BUG_ON(pfn + count > cma->base_pfn + cma->count);
 
-	free_contig_range(pfn, count);
+	trace_android_vh_cma_release_bypass(cma, pages, count, &bypass);
+	if (bypass)
+		return true;
+
+	if (cma->gcma)
+		gcma_free_range(pfn, pfn + count - 1);
+	else
+		free_contig_range(pfn, count);
 	cma_clear_bitmap(cma, pfn, count);
 	cma_sysfs_account_release_pages(cma, count);
 	trace_cma_release(cma->name, pfn, pages, count);
 
 	return true;
 }
+EXPORT_SYMBOL_GPL(cma_release);
 
 bool cma_free_folio(struct cma *cma, const struct folio *folio)
 {
@@ -640,3 +784,5 @@ int cma_check_range(u64 *start, u64 *end)
 
 	return cma_for_each_area(check_range, &range);
 }
+
+EXPORT_SYMBOL_GPL(cma_for_each_area);

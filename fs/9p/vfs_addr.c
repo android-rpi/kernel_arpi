@@ -98,8 +98,7 @@ static void v9fs_issue_read(struct netfs_io_subrequest *subreq)
 	if (!err)
 		subreq->transferred += total;
 
-	subreq->error = err;
-	netfs_read_subreq_terminated(subreq);
+	netfs_read_subreq_terminated(subreq, err, false);
 }
 
 /**

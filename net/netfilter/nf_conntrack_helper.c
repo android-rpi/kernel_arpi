@@ -180,10 +180,10 @@ nf_ct_helper_ext_add(struct nf_conn *ct, gfp_t gfp)
 	struct nf_conn_help *help;
 
 	help = nf_ct_ext_add(ct, NF_CT_EXT_HELPER, gfp);
-	if (help) {
-		__set_bit(IPS_HELPER_BIT, &ct->status);
+	if (help)
 		INIT_HLIST_HEAD(&help->expectations);
-	}
+	else
+		pr_debug("failed to add helper extension area");
 	return help;
 }
 EXPORT_SYMBOL_GPL(nf_ct_helper_ext_add);
@@ -202,8 +202,10 @@ int __nf_ct_try_assign_helper(struct nf_conn *ct, struct nf_conn *tmpl,
 		return 0;
 
 	help = nfct_help(tmpl);
-	if (help)
+	if (help != NULL) {
 		helper = rcu_dereference(help->helper);
+		set_bit(IPS_HELPER_BIT, &ct->status);
+	}
 
 	help = nfct_help(ct);
 
@@ -412,30 +414,17 @@ EXPORT_SYMBOL_GPL(nf_conntrack_helper_register);
 
 static bool expect_iter_me(struct nf_conntrack_expect *exp, void *data)
 {
+	struct nf_conn_help *help = nfct_help(exp->master);
 	const struct nf_conntrack_helper *me = data;
 	const struct nf_conntrack_helper *this;
 
-	this = rcu_dereference_protected(exp->helper,
-					 lockdep_is_held(&nf_conntrack_expect_lock));
-	if (this == me)
+	if (exp->helper == me)
 		return true;
 
-	this = rcu_dereference_protected(exp->assign_helper,
+	this = rcu_dereference_protected(help->helper,
 					 lockdep_is_held(&nf_conntrack_expect_lock));
 	return this == me;
 }
-
-void nf_conntrack_helper_release(struct nf_conntrack_helper *me)
-{
-	nf_ct_expect_iterate_destroy(expect_iter_me, me);
-	nf_ct_iterate_destroy(unhelp, me);
-
-	/* nf_ct_iterate_destroy() does an unconditional synchronize_rcu() as
-	 * last step, this ensures rcu readers of exp->helper are done.
-	 * No need for another synchronize_rcu() here.
-	 */
-}
-EXPORT_SYMBOL_GPL(nf_conntrack_helper_release);
 
 void nf_conntrack_helper_unregister(struct nf_conntrack_helper *me)
 {
@@ -449,7 +438,8 @@ void nf_conntrack_helper_unregister(struct nf_conntrack_helper *me)
 	 */
 	synchronize_rcu();
 
-	nf_conntrack_helper_release(me);
+	nf_ct_expect_iterate_destroy(expect_iter_me, me);
+	nf_ct_iterate_destroy(unhelp, me);
 }
 EXPORT_SYMBOL_GPL(nf_conntrack_helper_unregister);
 

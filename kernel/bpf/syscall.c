@@ -35,11 +35,12 @@
 #include <linux/rcupdate_trace.h>
 #include <linux/memcontrol.h>
 #include <linux/trace_events.h>
-#include <linux/cookie.h>
 
 #include <net/netfilter/nf_bpf_link.h>
 #include <net/netkit.h>
 #include <net/tcx.h>
+
+#include <trace/hooks/syscall_check.h>
 
 #define IS_FD_ARRAY(map) ((map)->map_type == BPF_MAP_TYPE_PERF_EVENT_ARRAY || \
 			  (map)->map_type == BPF_MAP_TYPE_CGROUP_ARRAY || \
@@ -52,7 +53,6 @@
 #define BPF_OBJ_FLAG_MASK   (BPF_F_RDONLY | BPF_F_WRONLY)
 
 DEFINE_PER_CPU(int, bpf_prog_active);
-DEFINE_COOKIE(bpf_map_cookie);
 static DEFINE_IDR(prog_idr);
 static DEFINE_SPINLOCK(prog_idr_lock);
 static DEFINE_IDR(map_idr);
@@ -765,7 +765,6 @@ static void bpf_map_free_deferred(struct work_struct *work)
 
 	security_bpf_map_free(map);
 	bpf_map_release_memcg(map);
-	bpf_map_owner_free(map);
 	bpf_map_free(map);
 }
 
@@ -860,12 +859,12 @@ static void bpf_map_show_fdinfo(struct seq_file *m, struct file *filp)
 	struct bpf_map *map = filp->private_data;
 	u32 type = 0, jited = 0;
 
-	spin_lock(&map->owner_lock);
-	if (map->owner) {
-		type  = map->owner->type;
-		jited = map->owner->jited;
+	if (map_type_contains_progs(map)) {
+		spin_lock(&map->owner.lock);
+		type  = map->owner.type;
+		jited = map->owner.jited;
+		spin_unlock(&map->owner.lock);
 	}
-	spin_unlock(&map->owner_lock);
 
 	seq_printf(m,
 		   "map_type:\t%u\n"
@@ -1356,14 +1355,10 @@ static int map_create(union bpf_attr *attr)
 	if (err < 0)
 		goto free_map;
 
-	preempt_disable();
-	map->cookie = gen_cookie_next(&bpf_map_cookie);
-	preempt_enable();
-
 	atomic64_set(&map->refcnt, 1);
 	atomic64_set(&map->usercnt, 1);
 	mutex_init(&map->freeze_mutex);
-	spin_lock_init(&map->owner_lock);
+	spin_lock_init(&map->owner.lock);
 
 	if (attr->btf_key_type_id || attr->btf_value_type_id ||
 	    /* Even the map's value is a kernel's struct,
@@ -2195,8 +2190,6 @@ static void __bpf_prog_put_rcu(struct rcu_head *rcu)
 	struct bpf_prog_aux *aux = container_of(rcu, struct bpf_prog_aux, rcu);
 
 	btf_put(aux->btf);
-	kvfree(aux->jited_linfo);
-	kvfree(aux->linfo);
 	kvfree(aux->func_info);
 	kfree(aux->func_info_aux);
 	free_uid(aux->user);
@@ -2206,13 +2199,16 @@ static void __bpf_prog_put_rcu(struct rcu_head *rcu)
 
 static void __bpf_prog_put_noref(struct bpf_prog *prog, bool deferred)
 {
+	bpf_prog_kallsyms_del_all(prog);
 	module_put(prog->aux->mod);
+	kvfree(prog->aux->jited_linfo);
+	kvfree(prog->aux->linfo);
 	kfree(prog->aux->kfunc_tab);
 	if (prog->aux->attach_btf)
 		btf_put(prog->aux->attach_btf);
 
 	if (deferred) {
-		if (bpf_prog_runs_sleepable(prog))
+		if (prog->sleepable)
 			call_rcu_tasks_trace(&prog->aux->rcu, __bpf_prog_put_rcu);
 		else
 			call_rcu(&prog->aux->rcu, __bpf_prog_put_rcu);
@@ -3695,47 +3691,20 @@ static int bpf_perf_link_fill_kprobe(const struct perf_event *event,
 	info->perf_event.kprobe.cookie = event->bpf_cookie;
 	return 0;
 }
-
-static void bpf_perf_link_fdinfo_kprobe(const struct perf_event *event,
-					struct seq_file *seq)
-{
-	const char *name;
-	int err;
-	u32 prog_id, type;
-	u64 offset, addr;
-	unsigned long missed;
-
-	err = bpf_get_perf_event_info(event, &prog_id, &type, &name,
-				      &offset, &addr, &missed);
-	if (err)
-		return;
-
-	seq_printf(seq,
-		   "name:\t%s\n"
-		   "offset:\t%#llx\n"
-		   "missed:\t%lu\n"
-		   "addr:\t%#llx\n"
-		   "event_type:\t%s\n"
-		   "cookie:\t%llu\n",
-		   name, offset, missed, addr,
-		   type == BPF_FD_TYPE_KRETPROBE ?  "kretprobe" : "kprobe",
-		   event->bpf_cookie);
-	kfree_const(name);
-}
 #endif
 
 #ifdef CONFIG_UPROBE_EVENTS
 static int bpf_perf_link_fill_uprobe(const struct perf_event *event,
 				     struct bpf_link_info *info)
 {
-	u64 ref_ctr_offset, offset;
 	char __user *uname;
+	u64 addr, offset;
 	u32 ulen, type;
 	int err;
 
 	uname = u64_to_user_ptr(info->perf_event.uprobe.file_name);
 	ulen = info->perf_event.uprobe.name_len;
-	err = bpf_perf_link_fill_common(event, uname, &ulen, &offset, &ref_ctr_offset,
+	err = bpf_perf_link_fill_common(event, uname, &ulen, &offset, &addr,
 					&type, NULL);
 	if (err)
 		return err;
@@ -3747,34 +3716,7 @@ static int bpf_perf_link_fill_uprobe(const struct perf_event *event,
 	info->perf_event.uprobe.name_len = ulen;
 	info->perf_event.uprobe.offset = offset;
 	info->perf_event.uprobe.cookie = event->bpf_cookie;
-	info->perf_event.uprobe.ref_ctr_offset = ref_ctr_offset;
 	return 0;
-}
-
-static void bpf_perf_link_fdinfo_uprobe(const struct perf_event *event,
-					struct seq_file *seq)
-{
-	const char *name;
-	int err;
-	u32 prog_id, type;
-	u64 offset, ref_ctr_offset;
-	unsigned long missed;
-
-	err = bpf_get_perf_event_info(event, &prog_id, &type, &name,
-				      &offset, &ref_ctr_offset, &missed);
-	if (err)
-		return;
-
-	seq_printf(seq,
-		   "name:\t%s\n"
-		   "offset:\t%#llx\n"
-		   "ref_ctr_offset:\t%#llx\n"
-		   "event_type:\t%s\n"
-		   "cookie:\t%llu\n",
-		   name, offset, ref_ctr_offset,
-		   type == BPF_FD_TYPE_URETPROBE ?  "uretprobe" : "uprobe",
-		   event->bpf_cookie);
-	kfree_const(name);
 }
 #endif
 
@@ -3844,80 +3786,10 @@ static int bpf_perf_link_fill_link_info(const struct bpf_link *link,
 	}
 }
 
-static void bpf_perf_event_link_show_fdinfo(const struct perf_event *event,
-					    struct seq_file *seq)
-{
-	seq_printf(seq,
-		   "type:\t%u\n"
-		   "config:\t%llu\n"
-		   "event_type:\t%s\n"
-		   "cookie:\t%llu\n",
-		   event->attr.type, event->attr.config,
-		   "event", event->bpf_cookie);
-}
-
-static void bpf_tracepoint_link_show_fdinfo(const struct perf_event *event,
-					    struct seq_file *seq)
-{
-	int err;
-	const char *name;
-	u32 prog_id;
-
-	err = bpf_get_perf_event_info(event, &prog_id, NULL, &name, NULL,
-				      NULL, NULL);
-	if (err)
-		return;
-
-	seq_printf(seq,
-		   "tp_name:\t%s\n"
-		   "event_type:\t%s\n"
-		   "cookie:\t%llu\n",
-		   name, "tracepoint", event->bpf_cookie);
-	kfree_const(name);
-}
-
-static void bpf_probe_link_show_fdinfo(const struct perf_event *event,
-				       struct seq_file *seq)
-{
-#ifdef CONFIG_KPROBE_EVENTS
-	if (event->tp_event->flags & TRACE_EVENT_FL_KPROBE)
-		return bpf_perf_link_fdinfo_kprobe(event, seq);
-#endif
-
-#ifdef CONFIG_UPROBE_EVENTS
-	if (event->tp_event->flags & TRACE_EVENT_FL_UPROBE)
-		return bpf_perf_link_fdinfo_uprobe(event, seq);
-#endif
-}
-
-static void bpf_perf_link_show_fdinfo(const struct bpf_link *link,
-				      struct seq_file *seq)
-{
-	struct bpf_perf_link *perf_link;
-	const struct perf_event *event;
-
-	perf_link = container_of(link, struct bpf_perf_link, link);
-	event = perf_get_event(perf_link->perf_file);
-	if (IS_ERR(event))
-		return;
-
-	switch (event->prog->type) {
-	case BPF_PROG_TYPE_PERF_EVENT:
-		return bpf_perf_event_link_show_fdinfo(event, seq);
-	case BPF_PROG_TYPE_TRACEPOINT:
-		return bpf_tracepoint_link_show_fdinfo(event, seq);
-	case BPF_PROG_TYPE_KPROBE:
-		return bpf_probe_link_show_fdinfo(event, seq);
-	default:
-		return;
-	}
-}
-
 static const struct bpf_link_ops bpf_perf_link_lops = {
 	.release = bpf_perf_link_release,
 	.dealloc = bpf_perf_link_dealloc,
 	.fill_link_info = bpf_perf_link_fill_link_info,
-	.show_fdinfo = bpf_perf_link_show_fdinfo,
 };
 
 static int bpf_perf_link_attach(const union bpf_attr *attr, struct bpf_prog *prog)
@@ -4204,25 +4076,6 @@ static int bpf_prog_attach_check_attach_type(const struct bpf_prog *prog,
 	}
 }
 
-static bool is_cgroup_prog_type(enum bpf_prog_type ptype, enum bpf_attach_type atype,
-				bool check_atype)
-{
-	switch (ptype) {
-	case BPF_PROG_TYPE_CGROUP_DEVICE:
-	case BPF_PROG_TYPE_CGROUP_SKB:
-	case BPF_PROG_TYPE_CGROUP_SOCK:
-	case BPF_PROG_TYPE_CGROUP_SOCK_ADDR:
-	case BPF_PROG_TYPE_CGROUP_SOCKOPT:
-	case BPF_PROG_TYPE_CGROUP_SYSCTL:
-	case BPF_PROG_TYPE_SOCK_OPS:
-		return true;
-	case BPF_PROG_TYPE_LSM:
-		return check_atype ? atype == BPF_LSM_CGROUP : true;
-	default:
-		return false;
-	}
-}
-
 #define BPF_PROG_ATTACH_LAST_FIELD expected_revision
 
 #define BPF_F_ATTACH_MASK_BASE	\
@@ -4253,9 +4106,6 @@ static int bpf_prog_attach(const union bpf_attr *attr)
 	if (bpf_mprog_supported(ptype)) {
 		if (attr->attach_flags & ~BPF_F_ATTACH_MASK_MPROG)
 			return -EINVAL;
-	} else if (is_cgroup_prog_type(ptype, 0, false)) {
-		if (attr->attach_flags & ~(BPF_F_ATTACH_MASK_BASE | BPF_F_ATTACH_MASK_MPROG))
-			return -EINVAL;
 	} else {
 		if (attr->attach_flags & ~BPF_F_ATTACH_MASK_BASE)
 			return -EINVAL;
@@ -4273,11 +4123,6 @@ static int bpf_prog_attach(const union bpf_attr *attr)
 		return -EINVAL;
 	}
 
-	if (is_cgroup_prog_type(ptype, prog->expected_attach_type, true)) {
-		ret = cgroup_bpf_prog_attach(attr, ptype, prog);
-		goto out;
-	}
-
 	switch (ptype) {
 	case BPF_PROG_TYPE_SK_SKB:
 	case BPF_PROG_TYPE_SK_MSG:
@@ -4289,6 +4134,20 @@ static int bpf_prog_attach(const union bpf_attr *attr)
 	case BPF_PROG_TYPE_FLOW_DISSECTOR:
 		ret = netns_bpf_prog_attach(attr, prog);
 		break;
+	case BPF_PROG_TYPE_CGROUP_DEVICE:
+	case BPF_PROG_TYPE_CGROUP_SKB:
+	case BPF_PROG_TYPE_CGROUP_SOCK:
+	case BPF_PROG_TYPE_CGROUP_SOCK_ADDR:
+	case BPF_PROG_TYPE_CGROUP_SOCKOPT:
+	case BPF_PROG_TYPE_CGROUP_SYSCTL:
+	case BPF_PROG_TYPE_SOCK_OPS:
+	case BPF_PROG_TYPE_LSM:
+		if (ptype == BPF_PROG_TYPE_LSM &&
+		    prog->expected_attach_type != BPF_LSM_CGROUP)
+			ret = -EINVAL;
+		else
+			ret = cgroup_bpf_prog_attach(attr, ptype, prog);
+		break;
 	case BPF_PROG_TYPE_SCHED_CLS:
 		if (attr->attach_type == BPF_TCX_INGRESS ||
 		    attr->attach_type == BPF_TCX_EGRESS)
@@ -4299,7 +4158,7 @@ static int bpf_prog_attach(const union bpf_attr *attr)
 	default:
 		ret = -EINVAL;
 	}
-out:
+
 	if (ret)
 		bpf_prog_put(prog);
 	return ret;
@@ -4329,9 +4188,6 @@ static int bpf_prog_detach(const union bpf_attr *attr)
 		} else if (!bpf_mprog_detach_empty(ptype)) {
 			return -EPERM;
 		}
-	} else if (is_cgroup_prog_type(ptype, 0, false)) {
-		if (attr->attach_flags || attr->relative_fd)
-			return -EINVAL;
 	} else if (attr->attach_flags ||
 		   attr->relative_fd ||
 		   attr->expected_revision) {
@@ -4378,7 +4234,7 @@ static int bpf_prog_detach(const union bpf_attr *attr)
 #define BPF_PROG_QUERY_LAST_FIELD query.revision
 
 static int bpf_prog_query(const union bpf_attr *attr,
-			  union bpf_attr __user *uattr, u32 uattr_size)
+			  union bpf_attr __user *uattr)
 {
 	if (!bpf_net_capable())
 		return -EPERM;
@@ -4417,7 +4273,7 @@ static int bpf_prog_query(const union bpf_attr *attr,
 	case BPF_CGROUP_GETSOCKOPT:
 	case BPF_CGROUP_SETSOCKOPT:
 	case BPF_LSM_CGROUP:
-		return cgroup_bpf_prog_query(attr, uattr, uattr_size);
+		return cgroup_bpf_prog_query(attr, uattr);
 	case BPF_LIRC_MODE2:
 		return lirc_prog_query(attr, uattr);
 	case BPF_FLOW_DISSECTOR:
@@ -5788,7 +5644,7 @@ static int bpf_prog_bind_map(union bpf_attr *attr)
 	/* The bpf program will not access the bpf map, but for the sake of
 	 * simplicity, increase sleepable_refcnt for sleepable program as well.
 	 */
-	if (bpf_prog_runs_sleepable(prog))
+	if (prog->sleepable)
 		atomic64_inc(&map->sleepable_refcnt);
 	memcpy(used_maps_new, used_maps_old,
 	       sizeof(used_maps_old[0]) * prog->aux->used_map_cnt);
@@ -5838,6 +5694,8 @@ static int __sys_bpf(enum bpf_cmd cmd, bpfptr_t uattr, unsigned int size)
 	if (copy_from_bpfptr(&attr, uattr, size) != 0)
 		return -EFAULT;
 
+	trace_android_vh_check_bpf_syscall(cmd, &attr, size);
+
 	err = security_bpf(cmd, &attr, size);
 	if (err < 0)
 		return err;
@@ -5877,7 +5735,7 @@ static int __sys_bpf(enum bpf_cmd cmd, bpfptr_t uattr, unsigned int size)
 		err = bpf_prog_detach(&attr);
 		break;
 	case BPF_PROG_QUERY:
-		err = bpf_prog_query(&attr, uattr.user, size);
+		err = bpf_prog_query(&attr, uattr.user);
 		break;
 	case BPF_PROG_TEST_RUN:
 		err = bpf_prog_test_run(&attr, uattr.user);
