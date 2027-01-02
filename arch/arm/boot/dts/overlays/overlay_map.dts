@@ -20,6 +20,10 @@
 		deprecated = "use i2c-sensor,bmp085";
 	};
 
+	bt-on-pi5 {
+		bcm2712;
+	};
+
 	cm-swap-i2c0 {
 		bcm2835;
 		bcm2711;

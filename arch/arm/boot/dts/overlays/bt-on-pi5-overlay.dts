@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0
+/dts-v1/;
+/plugin/;
+
+/* Drive BT_ON high, to use Bluetooth from userspace with krnbt=off */
+
+#include <dt-bindings/gpio/gpio.h>
+
+/ {
+	compatible = "brcm,bcm2712";
+
+	fragment@0 {
+		target = <&gio>;
+		__overlay__ {
+			bt_on_hog: bt-on-hog {
+				gpio-hog;
+				gpios = <29 GPIO_ACTIVE_HIGH>;
+				output-high;
+				line-name = "BT_ON";
+			};
+		};
+	};
+};

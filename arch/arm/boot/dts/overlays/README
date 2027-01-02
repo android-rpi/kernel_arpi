@@ -912,6 +912,14 @@ Info:   This overlay is now deprecated - see i2c-sensor
 Load:   <Deprecated>
 
 
+Name:   bt-on-pi5
+Info:   Drive BT_ON high on Raspberry Pi 5, so that the onboard Bluetooth can be
+        used from userspace through ttyS0 when krnbt=off. Do not use with
+        krnbt=on, where the kernel driver controls BT_ON.
+Load:   dtoverlay=bt-on-pi5
+Params: <None>
+
+
 Name:   camera-mux-2port
 Info:   Configures a 2 port camera multiplexer
         Note that currently ALL IMX290 modules share a common clock, therefore
